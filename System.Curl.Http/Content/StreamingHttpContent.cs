@@ -5,6 +5,7 @@ using System.IO;
 using System.Net;
 using System.Threading.Tasks;
 using System.Curl.Http.Curl;
+using System.Curl.Http.Internal;
 
 namespace System.Curl.Http
 {
@@ -24,6 +25,8 @@ namespace System.Curl.Http
     /// </remarks>
     internal sealed class StreamingHttpContent : HttpContent
     {
+        private const string Category = "StreamingHttpContent";
+
         private readonly CurlResponseStream _stream;
 
         /// <summary>
@@ -45,6 +48,7 @@ namespace System.Curl.Http
 
             // Тело ответа не сериализуется обратно — это ответ, а не запрос.
             // Метод должен быть реализован, но для response-content не вызывается.
+            Logger.Trace(Category, "[serialize] called (stub)");
             return Task.CompletedTask;
         }
 
@@ -59,12 +63,14 @@ namespace System.Curl.Http
         protected override Task<Stream> CreateContentReadStreamAsync()
         {
             // Отдаём поток как есть — без буферизации.
+            Logger.Trace(Category, "[create-read-stream] called, returning CurlResponseStream");
             return Task.FromResult<Stream>(_stream);
         }
 
         /// <inheritdoc />
         protected override void Dispose(bool disposing)
         {
+            Logger.Trace(Category, $"[dispose] disposing={disposing}, canRead={_stream.CanRead}");
             if (disposing)
             {
                 _stream.Dispose();

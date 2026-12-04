@@ -179,11 +179,22 @@ namespace System.Curl.Http.Curl
         //  Callback'и libcurl
         // ================================================================
 
+        /// <summary>
+        /// Callback тела ответа: копирует данные в буфер или стриминговый поток.
+        /// </summary>
+        /// <param name="buffer">Указатель на данные.</param>
+        /// <param name="size">Размер элемента.</param>
+        /// <param name="nitems">Количество элементов.</param>
+        /// <param name="userdata">Пользовательский указатель.</param>
+        /// <returns>Количество обработанных байт.</returns>
         private UIntPtr OnWriteData(IntPtr buffer, UIntPtr size, UIntPtr nitems, IntPtr userdata)
         {
             var total = (int)(size.ToUInt64() * nitems.ToUInt64());
+            Logger.Trace(Category, $"[write] invoked: total={total}, buffer=0x{buffer.ToInt64():X}");
+
             if (total <= 0 || buffer == IntPtr.Zero)
             {
+                Logger.Trace(Category, $"[write] skip: total={total}, buffer=0x{buffer.ToInt64():X}");
                 return new UIntPtr((ulong)total);
             }
 
@@ -194,10 +205,12 @@ namespace System.Curl.Http.Curl
 
                 if (_responseStream != null)
                 {
+                    Logger.Trace(Category, $"[write] streaming chunk={total}");
                     _responseStream.Write(chunk, total);
                 }
                 else
                 {
+                    Logger.Trace(Category, $"[write] buffered chunk={total}");
                     _bodyStream!.Write(chunk, 0, total);
                 }
 
@@ -206,9 +219,6 @@ namespace System.Curl.Http.Curl
             catch (Exception ex)
             {
                 Logger.Error(Category, "Ошибка в OnWriteData.", ex);
-
-                // Возврат нуля сигнализирует libcurl прервать передачу
-                // с CURLE_WRITE_ERROR.
                 return UIntPtr.Zero;
             }
         }

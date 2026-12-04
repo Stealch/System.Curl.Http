@@ -30,13 +30,14 @@ namespace System.Curl.Http.Curl
     internal sealed class CurlMultiSession : IDisposable
     {
         private const string Category = "CurlMultiSession";
-        private const int PollTimeoutMs = 250;
+        private const int PollTimeoutMs = 1000;
 
         private IntPtr _multiHandle;
         private bool _disposed;
 
         /// <summary>
-        /// Создаёт multi-сессию. <c>curl_multi_init</c> вызывается сразу.
+        /// Создаёт multi-сессию. <c>curl_multi_init</c> вызывается сразу,
+        /// затем включается мультиплексирование (как curl.exe в parallel).
         /// </summary>
         /// <exception cref="InvalidOperationException">
         /// <c>curl_multi_init</c> вернул нулевой handle.
@@ -47,6 +48,15 @@ namespace System.Curl.Http.Curl
             if (_multiHandle == IntPtr.Zero)
             {
                 throw new InvalidOperationException("curl_multi_init вернул нулевой handle.");
+            }
+
+            // Как curl.exe в parallel_transfers: включаем мультиплексирование.
+            var pipeResult = NativeMethods.Curl_multi_setopt(
+                _multiHandle, CURLMoption.PIPELINING, CURLPIPE.MULTIPLEX);
+            if (pipeResult != CURLMcode.CURLM_OK)
+            {
+                Logger.Warning(Category,
+                    $"curl_multi_setopt(PIPELINING) failed: {pipeResult} ({(int)pipeResult}).");
             }
 
             Logger.Trace(Category, $"Создана multi-сессия: handle = 0x{_multiHandle.ToInt64():X}");
@@ -97,25 +107,16 @@ namespace System.Curl.Http.Curl
             {
                 Logger.Trace(Category, "Передача добавлена в multi-хэндл.");
 
-                var runningHandles = 0;
-
-                // Первый perform — запускает передачу.
-                var performResult = NativeMethods.Curl_multi_perform(_multiHandle, out runningHandles);
-                if (performResult != CURLMcode.CURLM_OK)
-                {
-                    throw new InvalidOperationException(
-                        $"curl_multi_perform failed: {performResult} ({(int)performResult}).");
-                }
-
-                Logger.Trace(Category, $"[multi] initial perform: running={runningHandles}");
-
+                // Как curl.exe в parallel_transfers: входим в цикл с still_running=1,
+                // первый perform — после poll.
+                var runningHandles = 1;
                 var iteration = 0;
+
                 while (runningHandles > 0)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     iteration++;
 
-                    // Ждём активности (или таймаута), чтобы не крутить цикл вхолостую.
                     var pollResult = NativeMethods.Curl_multi_poll(
                         _multiHandle,
                         IntPtr.Zero,
@@ -129,16 +130,14 @@ namespace System.Curl.Http.Curl
                             $"curl_multi_poll failed: {pollResult} ({(int)pollResult}).");
                     }
 
-                    Logger.Trace(Category, $"[multi] iter {iteration}: poll numFds={numFds}");
-
-                    performResult = NativeMethods.Curl_multi_perform(_multiHandle, out runningHandles);
+                    var performResult = NativeMethods.Curl_multi_perform(_multiHandle, out runningHandles);
                     if (performResult != CURLMcode.CURLM_OK)
                     {
                         throw new InvalidOperationException(
                             $"curl_multi_perform failed: {performResult} ({(int)performResult}).");
                     }
 
-                    Logger.Trace(Category, $"[multi] iter {iteration}: running={runningHandles}");
+                    Logger.Trace(Category, $"[multi] iter {iteration}: poll numFds={numFds}, running={runningHandles}");
                 }
 
                 // Передача завершена — читаем финальный CURLcode из очереди сообщений.
@@ -148,11 +147,9 @@ namespace System.Curl.Http.Curl
             }
             finally
             {
-                // Всегда снимаем easy-хэндл, даже при исключении.
                 var removeResult = NativeMethods.Curl_multi_remove_handle(_multiHandle, easyHandle);
                 if (removeResult != CURLMcode.CURLM_OK)
                 {
-                    // Не бросаем из finally — только логируем.
                     Logger.Warning(Category,
                         $"curl_multi_remove_handle failed: {removeResult} ({(int)removeResult}).");
                 }

@@ -1,7 +1,7 @@
 ﻿namespace System.Curl.Http.Interop
 {
     /// <summary>
-    /// Флаги для поля <c>flags</c> структуры <see cref="curl_blob"/>.
+    /// Флаги для поля <c>flags</c> структуры <see cref="Curl_blob"/>.
     /// Полное соответствие <c>curl.h</c> версии 8.18.
     /// </summary>
     /// <remarks>

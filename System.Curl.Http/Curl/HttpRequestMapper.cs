@@ -109,7 +109,6 @@ namespace System.Curl.Http.Curl
         //  Метод
         // ================================================================
 
-
         /// <summary>
         /// Маппит <see cref="HttpRequestMessage.Version"/> и
         /// <see cref="HttpRequestMessage.VersionPolicy"/> в <c>CURLOPT_HTTP_VERSION</c>
@@ -134,23 +133,12 @@ namespace System.Curl.Http.Curl
             else if (version.Major >= 2)
             {
                 // HTTP/2.
-                switch (policy)
+                curlVersion = policy switch
                 {
-                    case HttpVersionPolicy.RequestVersionExact:
-                        // Только HTTP/2, без отката (prior knowledge).
-                        curlVersion = CURL_HTTP_VERSION.V2_PRIOR_KNOWLEDGE;
-                        break;
-
-                    case HttpVersionPolicy.RequestVersionOrHigher:
-                        // HTTP/2 или выше — 2TLS (ALPN для HTTPS, иначе 1.1).
-                        curlVersion = CURL_HTTP_VERSION.V2TLS;
-                        break;
-
-                    default:
-                        // RequestVersionOrLower: HTTP/2, но с откатом на 1.1.
-                        curlVersion = CURL_HTTP_VERSION.V2TLS;
-                        break;
-                }
+                    HttpVersionPolicy.RequestVersionExact => CURL_HTTP_VERSION.V2_PRIOR_KNOWLEDGE,// Только HTTP/2, без отката (prior knowledge).
+                    HttpVersionPolicy.RequestVersionOrHigher => CURL_HTTP_VERSION.V2TLS,// HTTP/2 или выше — 2TLS (ALPN для HTTPS, иначе 1.1).
+                    _ => CURL_HTTP_VERSION.V2TLS,// RequestVersionOrLower: HTTP/2, но с откатом на 1.1.
+                };
             }
             else if (version.Major == 1 && version.Minor == 0)
             {

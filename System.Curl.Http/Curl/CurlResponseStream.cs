@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Curl.Http.Internal;
 
 namespace System.Curl.Http.Curl
 {
@@ -13,24 +14,10 @@ namespace System.Curl.Http.Curl
     /// Заполняется из нативного <c>WRITEFUNCTION</c> (поток multi-цикла),
     /// читается пользователем через <see cref="ReadAsync"/>.
     /// </summary>
-    /// <remarks>
-    /// <para>
-    /// <b>Модель.</b> Producer (callback) кладёт чанки в очередь и сигналит
-    /// <see cref="SemaphoreSlim"/>; consumer (читатель) ждёт сигнала и забирает.
-    /// Потокобезопасен: один producer, один consumer.
-    /// </para>
-    /// <para>
-    /// <b>Завершение.</b> Producer вызывает <see cref="Complete"/> (успех) или
-    /// <see cref="SetException"/> (ошибка). После этого <see cref="ReadAsync"/>
-    /// возвращает 0 (EOF) или бросает сохранённое исключение.
-    /// </para>
-    /// <para>
-    /// <b>Владение.</b> Поток не владеет multi-хэндлом — освобождение
-    /// ответственность вызывающего (<c>CurlHttpMessageHandler</c>).
-    /// </para>
-    /// </remarks>
     internal sealed class CurlResponseStream : Stream
     {
+        private const string Category = "CurlResponseStream";
+
         private readonly ConcurrentQueue<byte[]> _chunks = new ConcurrentQueue<byte[]>();
         private readonly SemaphoreSlim _signal = new SemaphoreSlim(0);
 
@@ -41,48 +28,63 @@ namespace System.Curl.Http.Curl
         private bool _disposed;
 
         /// <summary>
+        /// Возникает при освобождении потока. Используется для остановки
+        /// producer'а (multi-цикла).
+        /// </summary>
+        public event Action? Disposed;
+
+        /// <summary>
         /// Добавляет чанк данных. Вызывается из нативного callback'а (producer).
+        /// После <see cref="Dispose"/> — no-op (не бросает): producer может
+        /// продолжить писать, пока multi-цикл не остановится.
         /// </summary>
         /// <param name="buffer">Буфер с данными.</param>
         /// <param name="count">Количество байт.</param>
-        /// <exception cref="ObjectDisposedException">Поток освобождён.</exception>
         public void Write(byte[] buffer, int count)
         {
-            if (count <= 0)
+            if (count <= 0 || _disposed)
             {
+                Logger.Trace(Category, $"[write] skip: count={count}, disposed={_disposed}");
                 return;
-            }
-
-            if (_disposed)
-            {
-                throw new ObjectDisposedException(nameof(CurlResponseStream));
             }
 
             var chunk = new byte[count];
             Buffer.BlockCopy(buffer, 0, chunk, 0, count);
             _chunks.Enqueue(chunk);
             _signal.Release();
+            Logger.Trace(Category, $"[write] enqueued: count={count}, queued={_chunks.Count}");
         }
 
         /// <summary>
-        /// Сигнализирует успешное завершение передачи. Вызывается после
-        /// <c>CURLE_OK</c> из multi-цикла.
+        /// Сигнализирует успешное завершение передачи. После <see cref="Dispose"/> — no-op.
         /// </summary>
         public void Complete()
         {
+            if (_disposed)
+            {
+                return;
+            }
+
             _completed = true;
             _signal.Release();
+            Logger.Trace(Category, $"[complete] completed, queued={_chunks.Count}");
         }
 
         /// <summary>
-        /// Сигнализирует завершение с ошибкой. Вызывается при <c>CURLcode != CURLE_OK</c>.
+        /// Сигнализирует завершение с ошибкой. После <see cref="Dispose"/> — no-op.
         /// </summary>
         /// <param name="exception">Исключение, которое будет брошено читателю.</param>
         public void SetException(Exception exception)
         {
+            if (_disposed)
+            {
+                return;
+            }
+
             _exception = exception;
             _completed = true;
             _signal.Release();
+            Logger.Trace(Category, $"[setexception] {exception.GetType().Name}: {exception.Message}");
         }
 
         // ================================================================
@@ -134,9 +136,10 @@ namespace System.Curl.Http.Curl
 
             ThrowIfDisposed();
 
+            Logger.Trace(Category, $"[read] start: count={count}, completed={_completed}, queued={_chunks.Count}, current={(_currentChunk == null ? "null" : _currentChunk.Length.ToString())}");
+
             while (true)
             {
-                // 1. Есть незавершённый текущий чанк — дочитываем.
                 if (_currentChunk != null)
                 {
                     var available = _currentChunk.Length - _currentOffset;
@@ -150,30 +153,33 @@ namespace System.Curl.Http.Curl
                         _currentOffset = 0;
                     }
 
+                    Logger.Trace(Category, $"[read] from current: toCopy={toCopy}");
                     return toCopy;
                 }
 
-                // 2. Пробуем взять следующий чанк из очереди.
                 if (_chunks.TryDequeue(out var chunk))
                 {
                     _currentChunk = chunk;
                     _currentOffset = 0;
+                    Logger.Trace(Category, $"[read] dequeued: len={chunk.Length}, remaining={_chunks.Count}");
                     continue;
                 }
 
-                // 3. Очередь пуста — если передача завершена, это EOF/ошибка.
                 if (_completed)
                 {
                     if (_exception != null)
                     {
+                        Logger.Trace(Category, $"[read] throw exception: {_exception.Message}");
                         throw _exception;
                     }
 
+                    Logger.Trace(Category, "[read] EOF");
                     return 0;
                 }
 
-                // 4. Ждём сигнала от producer'а.
+                Logger.Trace(Category, "[read] waiting on signal...");
                 await _signal.WaitAsync(cancellationToken).ConfigureAwait(false);
+                Logger.Trace(Category, $"[read] signal received, queued={_chunks.Count}");
             }
         }
 
@@ -203,7 +209,11 @@ namespace System.Curl.Http.Curl
             }
         }
 
-        /// <inheritdoc />
+        /// <summary>
+        /// Освобождает поток. Producer (<see cref="Write"/>) после этого — no-op.
+        /// Сигналит подписчикам <see cref="Disposed"/> для остановки multi-цикла.
+        /// </summary>
+        /// <param name="disposing"><see langword="true"/> при явном вызове.</param>
         protected override void Dispose(bool disposing)
         {
             if (_disposed)
@@ -212,9 +222,28 @@ namespace System.Curl.Http.Curl
             }
 
             _disposed = true;
+            Logger.Trace(Category, $"[dispose] queued={_chunks.Count}, completed={_completed}");
 
             if (disposing)
             {
+                try
+                {
+                    Disposed?.Invoke();
+                }
+                catch
+                {
+                    // Подписчик не должен ломать dispose.
+                }
+
+                try
+                {
+                    _signal.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // уже освобождён
+                }
+
                 _signal.Dispose();
             }
 

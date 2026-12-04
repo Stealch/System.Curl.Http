@@ -87,6 +87,7 @@
     <Compile Include="Interop\CURLINFO.cs" />
     <Compile Include="Interop\CURLINFOtype.cs" />
     <Compile Include="Interop\CURLMcode.cs" />
+    <Compile Include="Interop\CURLMoption.cs" />
     <Compile Include="Interop\CURLMsg.cs" />
     <Compile Include="Interop\CURLoption.cs" />
     <Compile Include="Interop\CURLOPTTYPE.cs" />

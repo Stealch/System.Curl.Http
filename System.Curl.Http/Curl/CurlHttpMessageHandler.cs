@@ -36,6 +36,7 @@ namespace System.Curl.Http.Curl
         private const int DefaultMaxRedirs = 50;
         private GCHandle _clientCertBlobHandle;
         private IntPtr _clientCertBlobPtr = IntPtr.Zero;
+        private static readonly Delegates.curl_xferinfo_callback NoOpXferInfo = (clientp, dltotal, dlnow, ultotal, ulnow) => 0;
 
         // ================================================================
         //  Конфигурация транспорта
@@ -269,11 +270,20 @@ namespace System.Curl.Http.Curl
             var parser = new HttpResponseParser(stream);
             var multi = new CurlMultiSession();
 
+            var streamCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            stream.Disposed += () =>
+            {
+                try { streamCts.Cancel(); } catch { /* ignore */ }
+            };
+
             try
             {
                 await HttpRequestMapper.MapAsync(request, session, cancellationToken).ConfigureAwait(false);
                 ApplyTransportOptions(session, request.RequestUri);
                 ApplyCaBundle(session);
+
+                // Как curl.exe в parallel_transfers: PIPEWAIT=1.
+                session.SetPipeWait(true);
 
                 session.SetWriteCallback(parser.WriteCallback, parser.WriteUserData);
                 session.SetHeaderCallback(parser.HeaderCallback, parser.HeaderUserData);
@@ -281,8 +291,8 @@ namespace System.Curl.Http.Curl
                 cancellationToken.ThrowIfCancellationRequested();
 
                 var performTask = Task.Run(
-                    () => multi.PerformAsync(session.Handle, cancellationToken),
-                    cancellationToken);
+                    () => multi.PerformAsync(session.Handle, streamCts.Token),
+                    CancellationToken.None);
 
                 var completed = await Task.WhenAny(parser.HeadersReady, performTask).ConfigureAwait(false);
 
@@ -297,6 +307,7 @@ namespace System.Curl.Http.Curl
                     var parsedEmpty = parser.Complete();
                     var responseEmpty = BuildResponse(request, parsedEmpty, parsedEmpty.StatusCode);
                     CleanupStreaming(session, parser, multi);
+                    streamCts.Dispose();
                     return responseEmpty;
                 }
 
@@ -338,6 +349,7 @@ namespace System.Curl.Http.Curl
                         finally
                         {
                             CleanupStreaming(session, parser, multi);
+                            streamCts.Dispose();
                         }
                     }, TaskScheduler.Default);
                 }
@@ -366,6 +378,7 @@ namespace System.Curl.Http.Curl
                     }
 
                     CleanupStreaming(session, parser, multi);
+                    streamCts.Dispose();
                 }
 
                 var response = BuildResponseWithContent(request, parser.Response, statusCode, content);
@@ -378,6 +391,7 @@ namespace System.Curl.Http.Curl
             catch (CurlException ex)
             {
                 CleanupStreaming(session, parser, multi);
+                streamCts.Dispose();
                 Logger.Error(Category, "Ошибка libcurl при выполнении запроса (streaming).", ex);
                 throw new HttpRequestException(
                     $"Ошибка HTTP-запроса: {ex.Message}",
@@ -387,6 +401,7 @@ namespace System.Curl.Http.Curl
             catch
             {
                 CleanupStreaming(session, parser, multi);
+                streamCts.Dispose();
                 throw;
             }
         }
@@ -665,14 +680,14 @@ namespace System.Curl.Http.Curl
             var pfx = cert.Export(X509ContentType.Pkcs12);
 
             _clientCertBlobHandle = GCHandle.Alloc(pfx, GCHandleType.Pinned);
-            var blob = new curl_blob
+            var blob = new Curl_blob
             {
                 data = _clientCertBlobHandle.AddrOfPinnedObject(),
                 len = (UIntPtr)(uint)pfx.Length,
                 flags = CURL_BLOB.NOCOPY,
             };
 
-            _clientCertBlobPtr = Marshal.AllocHGlobal(Marshal.SizeOf<curl_blob>());
+            _clientCertBlobPtr = Marshal.AllocHGlobal(Marshal.SizeOf<Curl_blob>());
             Marshal.StructureToPtr(blob, _clientCertBlobPtr, false);
 
             session.SetSslCertBlob(_clientCertBlobPtr);

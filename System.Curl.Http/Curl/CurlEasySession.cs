@@ -222,6 +222,19 @@ namespace System.Curl.Http.Curl
         }
 
         /// <summary>
+        /// Устанавливает <c>CURLOPT_PIPEWAIT</c>: предпочитать ожидание
+        /// мультиплексирования вместо нового соединения.
+        /// </summary>
+        /// <param name="wait"><see langword="true"/> — ждать мультиплексирования.</param>
+        public void SetPipeWait(bool wait)
+        {
+            ThrowIfDisposed();
+            CheckResult(
+                NativeMethods.Curl_easy_setopt(_handle, CURLoption.CURLOPT_PIPEWAIT, wait ? 1L : 0L),
+                "SetPipeWait");
+        }
+
+        /// <summary>
         /// Устанавливает метод HTTP-аутентификации на сервере.
         /// Битовая маска из <see cref="CURLAUTH"/>.
         /// </summary>
@@ -691,7 +704,7 @@ namespace System.Curl.Http.Curl
         /// <summary>
         /// Устанавливает клиентский сертификат из blob (PKCS#12).
         /// </summary>
-        /// <param name="blobPtr">Указатель на структуру <see cref="curl_blob"/>.</param>
+        /// <param name="blobPtr">Указатель на структуру <see cref="Curl_blob"/>.</param>
         public void SetSslCertBlob(IntPtr blobPtr)
         {
             ThrowIfDisposed();
@@ -749,17 +762,23 @@ namespace System.Curl.Http.Curl
         /// <summary>
         /// Устанавливает callback для тела ответа и пользовательский указатель.
         /// </summary>
+        /// <param name="callback">Callback для <c>CURLOPT_WRITEFUNCTION</c>.</param>
+        /// <param name="userData">Пользовательский указатель для <c>CURLOPT_WRITEDATA</c>.</param>
         public void SetWriteCallback(Delegates.curl_write_callback callback, IntPtr userData)
         {
             ThrowIfDisposed();
 
-            CheckResult(
-                NativeMethods.Curl_easy_setopt(_handle, CURLoption.CURLOPT_WRITEFUNCTION, callback),
-                "SetWriteCallback");
+            var funcResult = NativeMethods.Curl_easy_setopt(
+                _handle, CURLoption.CURLOPT_WRITEFUNCTION, callback);
+            Logger.Trace(Category,
+                $"SetWriteCallback(WRITEFUNCTION) => {funcResult} ({(int)funcResult}).");
+            CheckResult(funcResult, "SetWriteCallback");
 
-            CheckResult(
-                NativeMethods.Curl_easy_setopt(_handle, CURLoption.CURLOPT_WRITEDATA, userData),
-                "SetWriteData");
+            var dataResult = NativeMethods.Curl_easy_setopt(
+                _handle, CURLoption.CURLOPT_WRITEDATA, userData);
+            Logger.Trace(Category,
+                $"SetWriteCallback(WRITEDATA) => {dataResult} ({(int)dataResult}).");
+            CheckResult(dataResult, "SetWriteData");
         }
 
         /// <summary>

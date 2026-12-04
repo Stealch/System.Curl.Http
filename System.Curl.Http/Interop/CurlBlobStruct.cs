@@ -17,7 +17,7 @@ namespace System.Curl.Http.Interop
     /// </para>
     /// </remarks>
     [StructLayout(LayoutKind.Sequential)]
-    internal struct curl_blob
+    internal struct Curl_blob
     {
         /// <summary>Указатель на данные.</summary>
         public IntPtr data;
