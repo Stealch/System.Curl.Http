@@ -11,7 +11,7 @@
 
 ## 📖 Зачем это нужно?
 
-> **Проблема:** Стандартный `System.Net.Http.HttpClient` в .NET Framework 4.8 использует **Schannel** — системный TLS-стек Windows. 
+> **Проблема:** Стандартный `System.Net.Http.HttpClient` в .NET Framework 4.8 использует **Schannel** — системный TLS-стек Windows.
 > - В **Windows 7** Schannel не поддерживает TLS 1.3.
 > - В **Windows 8.1** поддержка ограничена.
 > - Современные API (DeepSeek, OpenAI, Anthropic, Discord и др.) требуют TLS 1.2+ со строгим набором шифров, которые Schannel на старых системах часто не поддерживает, что приводит к ошибкам рукопожатия (handshake failures).
@@ -73,7 +73,129 @@ class Program
     }
 }
 ```
+
 > ℹ️ **Совет:** Если в одном файле нужен доступ к стандартному BCL-овскому `HttpClient` параллельно с новым, используйте полное имя: `System.Net.Http.HttpClient`.
+
+---
+
+## 🌊 Стриминг ответа (ResponseHeadersRead)
+
+Для больших ответов, SSE, скачивания файлов используйте `HttpCompletionOption.ResponseHeadersRead` — заголовки возвращаются сразу, тело читается по мере поступления.
+
+**Важно (ограничение .NET Framework 4.8):** стандартный `HttpContent.ReadAsStreamAsync()` в net48 буферизует тело целиком (в отличие от .NET Core/5+, где он отдаёт поток сразу). Поэтому для настоящего стриминга используется дополнительное свойство `HttpResponseMessage.Stream` — оно возвращает `Stream`, который отдаёт данные по мере поступления из libcurl (через `curl_multi_*`), без буферизации в памяти.
+
+```csharp
+using System.Curl.Http;
+using System.IO;
+using System;
+
+class Program
+{
+    static async Task Main()
+    {
+        using var client = new HttpClient();
+        var request = new HttpRequestMessage(HttpMethod.Get, "https://httpbin.org/stream/20");
+
+        // Заголовки придут сразу, тело — по мере поступления
+        using var response = await client.SendAsync(
+            request,
+            HttpCompletionOption.ResponseHeadersRead);
+
+        response.EnsureSuccessStatusCode();
+
+        // Настоящий стриминг: response.Stream (доп. свойство, не BCL)
+        Stream stream = response.Stream;
+
+        var buffer = new byte[8192];
+        int read;
+        while ((read = await stream.ReadAsync(buffer, 0, buffer.Length)) > 0)
+        {
+            // Обрабатываем chunk по мере поступления (не ждём всё тело)
+            Console.WriteLine($"Получено {read} байт");
+        }
+    }
+}
+```
+
+### Что под капотом
+
+- `curl_multi_*` (не `curl_easy_perform`) — неблокирующий цикл `curl_multi_poll` → `curl_multi_perform`.
+- `CurlResponseStream` — producer/consumer поток: нативный `WRITEFUNCTION` кладёт чанки в очередь (`ConcurrentQueue` + `SemaphoreSlim`), читатель забирает через `ReadAsync`.
+- `HttpResponseMessage.Stream` — этот поток; `Dispose` response освобождает его и останавливает multi-цикл (через `CancellationTokenSource`).
+- BCL-совместимость сохранена: `response.Content.ReadAsStreamAsync()` / `ReadAsByteArrayAsync()` / `ReadAsStringAsync()` работают как обычно — но в net48 буферизуют тело (через `StreamingHttpContent.SerializeToStreamAsync`, который копирует поток в буфер). Это поведение BCL, не наше ограничение.
+
+### Когда использовать что
+
+| Сценарий | Метод | Поведение |
+|---|---|---|
+| Маленький ответ (JSON, текст) | `GetAsync` / `Content.ReadAsStringAsync()` | Буферизация (BCL-совместимо) |
+| Большой ответ, SSE, файл | `SendAsync(..., ResponseHeadersRead)` + `response.Stream` | Настоящий стриминг (по мере поступления) |
+| Нужен Stream в BCL-стиле | `Content.ReadAsStreamAsync()` | Буферизация (net48), но API совместим |
+
+> ⚠️ Не вызывайте `response.Stream` после `response.Dispose()` — поток освобождается вместе с `response`. Читайте до `Dispose` (или не оборачивайте `response` в `using`, если поток нужен дольше).
+
+---
+
+## 🌐 Прокси
+
+Прокси настраивается через `HttpClientHandler` (или `SocketsHttpHandler`), как в BCL.
+
+```csharp
+using System.Curl.Http;
+using System.Net;
+
+var handler = new HttpClientHandler
+{
+    UseProxy = true,
+    Proxy = new WebProxy("http://proxy.example.com:8080"),
+    // Список хостов, для которых прокси обходится (через запятую)
+    // NoProxyList = "localhost,127.0.0.1,.internal",
+};
+
+using var client = new HttpClient(handler);
+var response = await client.GetAsync("https://api.deepseek.com/v1/models");
+```
+
+### Поддерживаемые схемы прокси
+
+- HTTP, HTTPS (`http://`, `https://`)
+- SOCKS4, SOCKS4a (`socks4://`, `socks4a://`)
+- SOCKS5, SOCKS5h (`socks5://`, `socks5h://` — `h` = разрешение DNS на стороне прокси)
+- Pre-proxy (цепочка SOCKS → HTTP): `PreProxy` в `HttpClientHandler`
+
+### Аутентификация на прокси
+
+- `ProxyCredentials` (`ICredentials`) — Basic, NTLM, Negotiate, Bearer, AWS SigV4 (через `ProxyAuth` — битовая маска `CURLAUTH`).
+- `ProxyAuth` — явная маска методов (`CURLAUTH.BASIC`, `CURLAUTH.NTLM`, `CURLAUTH.NEGOTIATE`, `CURLAUTH.BEARER`, `CURLAUTH.AWS_SIGV4`, `CURLAUTH.ANY`).
+
+### TLS для HTTPS-прокси (отдельно от TLS к серверу)
+
+- `ProxySslVerifyPeer` / `ProxySslVerifyHost` (по умолчанию `true`)
+- `ProxyCaBundle` / `ProxyCaPath` — CA для проверки прокси
+- `ProxySslVersion` — версия TLS для прокси
+- `ProxyClientCert` / `ProxyClientKey` / `ProxyKeyPassword` — mTLS к прокси
+- `ProxyPinnedPublicKey` — пиннинг ключа прокси
+
+### Учётные данные сервера (не прокси)
+
+- `Credentials` (`ICredentials`) — Basic
+- `UseDefaultCredentials = true` — Negotiate / SPNEGO / Kerberos через SSPI (Windows)
+
+```csharp
+var handler = new HttpClientHandler
+{
+    UseProxy = true,
+    Proxy = new WebProxy("socks5h://proxy.example.com:1080"),
+    ProxyCredentials = new NetworkCredential("user", "pass"),
+    ProxyAuth = CURLAUTH.BASIC | CURLAUTH.NTLM, // или CURLAUTH.ANY
+    ProxySslVerifyPeer = true,
+    ProxyCaBundle = @"C:\certs\proxy-ca.pem",
+};
+
+using var client = new HttpClient(handler);
+```
+
+> ℹ️ **Pre-proxy (цепочка SOCKS → HTTP)** — через `PreProxy` в `HttpClientHandler` (например, `PreProxy = "socks5://localhost:1080"` + `Proxy = "http://corp-proxy:8080"`). libcurl сначала подключится к SOCKS, затем через него — к HTTP-прокси.
 
 ---
 
@@ -82,6 +204,7 @@ class Program
 Библиотека предоставляет собственные реализации ключевых типов в пространстве имен `System.Curl.Http`, которые полностью заменяют BCL-овские при соответствующем `using`.
 
 ### ✅ Подменяемые типы (`System.Curl.Http`)
+
 * `HttpClient`, `HttpMessageHandler`, `HttpClientHandler`
 * `SocketsHttpHandler` *(заглушка для совместимости кода)*
 * `HttpRequestMessage`, `HttpResponseMessage`
@@ -92,6 +215,7 @@ class Program
 * `HttpRequestException`, `SslClientAuthenticationOptions`
 
 ### ℹ️ НЕ подменяются (используются стандартные BCL)
+
 * `System.Uri` *(парсер URI, не привязан к HTTP-транспорту)*
 * `System.Net.Http.Headers.*` *(парсеры заголовков по RFC, не привязаны к TLS/сокетам)*
 * `System.Net.Security.SslPolicyErrors`, `EncryptionPolicy`, `SslProtocols`
@@ -115,14 +239,14 @@ class Program
 +-----------------------------------+      +------------------------+
 | HttpRequestMapper                 | ---> | CurlEasySession        |
 +-----------------------------------+      +------------------------+
-                                                  │ (P/Invoke)
-                                                  ▼
+                                                 │ (P/Invoke)
+                                                 ▼
 +-----------------------------------+      +------------------------+
 | LibCurlLoader                     | ---> | libcurl + OpenSSL      |  ---> Интернет / API
 | (Распаковка из EmbeddedResource)  |      | (x64 / x86 .dll)       |
 +-----------------------------------+      +------------------------+
-                                                  │ (Callbacks)
-                                                  ▼
+                                                 │ (Callbacks)
+                                                 ▼
 +-----------------------------------+      +------------------------+
 | HttpResponseParser                | <--- | ParsedHttpResponse     |
 +-----------------------------------+      +------------------------+
