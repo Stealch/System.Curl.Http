@@ -1,6 +1,7 @@
 ﻿#nullable enable
 
 using System;
+using System.IO;
 
 namespace System.Curl.Http
 {
@@ -85,6 +86,22 @@ namespace System.Curl.Http
         public HttpResponseHeaders TrailingHeaders => _trailingHeaders ??= new HttpResponseHeaders();
 
         /// <summary>
+        /// Поток тела ответа для настоящего стриминга (по мере поступления данных).
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// Дополнительное свойство (нет в BCL). В отличие от
+        /// <see cref="HttpContent.ReadAsStreamAsync"/>, который в .NET Framework 4.8
+        /// буферизует тело, этот поток отдаёт данные по мере поступления из libcurl.
+        /// </para>
+        /// <para>
+        /// <see langword="null"/> для буферизующего режима
+        /// (<see cref="HttpCompletionOption.ResponseContentRead"/>).
+        /// </para>
+        /// </remarks>
+        public Stream? Stream { get; set; }
+
+        /// <summary>
         /// <see langword="true"/>, если статус-код в диапазоне 200–299.
         /// </summary>
         public bool IsSuccessStatusCode => StatusCode >= HttpStatusCode.OK && (int)StatusCode <= 299;
@@ -135,6 +152,9 @@ namespace System.Curl.Http
 
             if (disposing)
             {
+                Stream?.Dispose();
+                Stream = null;
+
                 Content?.Dispose();
                 Content = null;
             }

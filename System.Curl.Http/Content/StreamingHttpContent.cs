@@ -39,17 +39,28 @@ namespace System.Curl.Http
         }
 
         /// <inheritdoc />
-        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
         {
             if (stream == null)
             {
                 throw new ArgumentNullException(nameof(stream));
             }
 
-            // Тело ответа не сериализуется обратно — это ответ, а не запрос.
-            // Метод должен быть реализован, но для response-content не вызывается.
-            Logger.Trace(Category, "[serialize] called (stub)");
-            return Task.CompletedTask;
+            // BCL-путь (ReadAsStreamAsync/ReadAsByteArrayAsync/ReadAsStringAsync)
+            // буферизует тело через этот метод. Копируем данные из
+            // CurlResponseStream в целевой поток — это не настоящий стриминг
+            // (BCL в net48 не поддерживает его через HttpContent), но
+            // обеспечивает совместимость API.
+            Logger.Trace(Category, "[serialize] copying CurlResponseStream to target");
+
+            var buffer = new byte[81920];
+            int read;
+            while ((read = await _stream.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) > 0)
+            {
+                await stream.WriteAsync(buffer, 0, read).ConfigureAwait(false);
+            }
+
+            Logger.Trace(Category, "[serialize] done");
         }
 
         /// <inheritdoc />

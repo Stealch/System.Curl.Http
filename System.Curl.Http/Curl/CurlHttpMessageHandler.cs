@@ -383,6 +383,10 @@ namespace System.Curl.Http.Curl
 
                 var response = BuildResponseWithContent(request, parser.Response, statusCode, content);
 
+                // Дополнительное свойство: настоящий поток для стриминга
+                // (BCL ReadAsStreamAsync в net48 буферизует).
+                response.Stream = stream;
+
                 Logger.Trace(Category,
                     $"Ответ получен (streaming): {statusCode} {parser.Response.ReasonPhrase}.");
 
