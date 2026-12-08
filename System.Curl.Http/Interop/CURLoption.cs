@@ -17,6 +17,11 @@
     /// с оригинальными именами и значениями для совместимости.
     /// </para>
     /// </remarks>
+
+    [System.Diagnostics.CodeAnalysis.SuppressMessage(
+        "Roslynator",
+        "RCS1154:Sort enum members",
+    Justification = "ABI-enum: значения соответствуют curl.h 8.15 (тип + номер), сортировка сломает соответствие.")]
     internal enum CURLoption
     {
         // ===== CBPOINT / OBJECTPOINT / STRINGPOINT / SLISTPOINT =====

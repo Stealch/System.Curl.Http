@@ -142,6 +142,7 @@ class Program
 
 ```csharp
 using System.Curl.Http;
+using System.Curl.Http.Interop; // для CURLAUTH
 using System.Net;
 
 var handler = new HttpClientHandler
@@ -287,7 +288,7 @@ Logger.EnableFileLogging();
 | **Credentials (сервер)** | ✅ | `Credentials` (Basic) и `UseDefaultCredentials` (Negotiate / SPNEGO / Kerberos через SSPI) проброшены в `libcurl`. |
 | **Client Certificates (mTLS к серверу)** | ✅ | `SslOptions.ClientCertificates` — экспорт `X509Certificate2` в PKCS#12, передача через `CURLOPT_SSLCERT_BLOB` + `CURLOPT_SSLCERTTYPE = "P12"`. |
 | **Стриминг ответа** | ✅ | `HttpCompletionOption.ResponseHeadersRead` Настоящий async-стриминг через `curl_multi_*` |
-| **CancelPendingRequests** | ⚠️ | `no-op`. Отмена конкретного запроса работает корректно только через `CancellationToken`. |
+| **CancelPendingRequests** | ✅ | Отменяет все активные запросы (отслеживание `CancellationTokenSource` на уровне `HttpClient`). Отмена конкретного запроса — через `CancellationToken`. |
 | **ServerCertificateCustomValidationCallback** | ⚠️ | Сохраняется для совместимости API, но пока не подключён к валидации `libcurl`. |
 
 ---

@@ -11,7 +11,7 @@
     /// Опция нужна только для нестандартных случаев.
     /// </para>
     /// </remarks>
-    internal static class CURLPROXY
+    public static class CURLPROXY
     {
         /// <summary><c>CURLPROXY_HTTP</c> — HTTP-прокси (по умолчанию).</summary>
         public const long HTTP = 0L;

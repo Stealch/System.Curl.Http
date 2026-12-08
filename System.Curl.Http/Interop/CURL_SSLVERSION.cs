@@ -10,7 +10,7 @@
     /// (через <c>CURL_SSLVERSION_MAX_*</c>).
     /// </para>
     /// </remarks>
-    internal static class CURL_SSLVERSION
+    public static class CURL_SSLVERSION
     {
         /// <summary><c>CURL_SSLVERSION_DEFAULT</c> — libcurl выберет сам.</summary>
         public const long DEFAULT = 0L;

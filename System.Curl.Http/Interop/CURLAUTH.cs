@@ -13,7 +13,7 @@
     /// чтобы заставить libcurl использовать только указанный метод.
     /// </para>
     /// </remarks>
-    internal static class CURLAUTH
+    public static class CURLAUTH
     {
         /// <summary><c>CURLAUTH_NONE</c> — без аутентификации.</summary>
         public const long NONE = 0L;
