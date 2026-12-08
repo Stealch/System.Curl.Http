@@ -34,6 +34,7 @@ namespace System.Curl.Http.Curl
         private IntPtr _headersList;
         private GCHandleScope _pinnedPostData;
         private GCHandleScope _pinnedPostDataHandle;
+        private IntPtr _errorBufferPtr = IntPtr.Zero;
         private bool _disposed;
 
         /// <summary>
@@ -311,6 +312,51 @@ namespace System.Curl.Http.Curl
             CheckResult(
                 NativeMethods.Curl_easy_setopt(_handle, CURLoption.CURLOPT_NOSIGNAL, noSignal ? 1L : 0L),
                 "SetNoSignal");
+        }
+
+        /// <summary>
+        /// Устанавливает <c>CURLOPT_ERRORBUFFER</c> для детальной диагностики
+        /// ошибок (например, точной причины TLS-хендшейка).
+        /// Буфер освобождается в <see cref="Dispose"/>.
+        /// </summary>
+        public void SetErrorBuffer()
+        {
+            ThrowIfDisposed();
+
+            if (_errorBufferPtr != IntPtr.Zero)
+            {
+                return;
+            }
+
+            _errorBufferPtr = System.Runtime.InteropServices.Marshal.AllocHGlobal(ErrorBufferSize);
+
+            // Обнуляем буфер (libcurl может не заполнить его при успехе).
+            for (var i = 0; i < ErrorBufferSize; i++)
+            {
+                System.Runtime.InteropServices.Marshal.WriteByte(_errorBufferPtr, i, 0);
+            }
+
+            CheckResult(
+                NativeMethods.Curl_easy_setopt(_handle, CURLoption.CURLOPT_ERRORBUFFER, _errorBufferPtr),
+                "SetErrorBuffer");
+        }
+
+        /// <summary>
+        /// Возвращает содержимое <c>CURLOPT_ERRORBUFFER</c> (детали последней
+        /// ошибки) или <see langword="null"/>, если буфер не установлен или пуст.
+        /// </summary>
+        /// <returns>Текст ошибки или <see langword="null"/>.</returns>
+        public string? GetErrorBuffer()
+        {
+            ThrowIfDisposed();
+
+            if (_errorBufferPtr == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            var text = NativeMethods.PtrToStringUtf8(_errorBufferPtr);
+            return string.IsNullOrEmpty(text) ? null : text;
         }
 
         /// <summary>
@@ -926,12 +972,20 @@ namespace System.Curl.Http.Curl
             }
         }
 
+        /// <summary>
+        /// Строит <see cref="CurlException"/> с деталями из <c>CURLOPT_ERRORBUFFER</c>,
+        /// если он установлен.
+        /// </summary>
+        /// <param name="operation">Имя операции.</param>
+        /// <param name="result">Код ошибки libcurl.</param>
+        /// <returns>Исключение.</returns>
         private CurlException BuildException(string operation, CURLcode result)
         {
             var errorPtr = NativeMethods.Curl_easy_strerror(result);
             var errorText = NativeMethods.PtrToStringUtf8(errorPtr) ?? $"CURLcode {(int)result}";
+            var errorBuffer = GetErrorBuffer();
 
-            return new CurlException(operation, result, errorText);
+            return new CurlException(operation, result, errorText, errorBuffer);
         }
 
         private void ThrowIfDisposed()
@@ -942,6 +996,11 @@ namespace System.Curl.Http.Curl
             }
         }
 
+        /// <inheritdoc />
+        /// <summary>
+        /// Освобождает easy-хэндл, список заголовков, pinned-буфер POST-данных
+        /// и буфер ошибок.
+        /// </summary>
         public void Dispose()
         {
             if (_disposed)
@@ -953,6 +1012,12 @@ namespace System.Curl.Http.Curl
 
             _pinnedPostData.Dispose();
             _pinnedPostDataHandle.Dispose();
+
+            if (_errorBufferPtr != IntPtr.Zero)
+            {
+                System.Runtime.InteropServices.Marshal.FreeHGlobal(_errorBufferPtr);
+                _errorBufferPtr = IntPtr.Zero;
+            }
 
             if (_headersList != IntPtr.Zero)
             {

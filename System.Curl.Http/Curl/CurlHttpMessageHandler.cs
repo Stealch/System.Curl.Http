@@ -34,9 +34,9 @@ namespace System.Curl.Http.Curl
     {
         private const string Category = "CurlHttpMessageHandler";
         private const int DefaultMaxRedirs = 50;
-        private GCHandle _clientCertBlobHandle;
-        private IntPtr _clientCertBlobPtr = IntPtr.Zero;
-        private static readonly Delegates.curl_xferinfo_callback NoOpXferInfo = (clientp, dltotal, dlnow, ultotal, ulnow) => 0;
+
+        // Lock для доступа к SslOptions (сертификаты могут меняться извне).
+        private readonly object _sslOptionsLock = new object();
 
         // ================================================================
         //  Конфигурация транспорта
@@ -203,8 +203,6 @@ namespace System.Curl.Http.Curl
                 throw new ArgumentNullException(nameof(request));
             }
 
-            // Решение о режиме принимает HttpClient через HttpCompletionOption,
-            // транспорт читает его из Options запроса.
             var completionOption = GetCompletionOption(request);
 
             if (completionOption == HttpCompletionOption.ResponseHeadersRead)
@@ -225,11 +223,20 @@ namespace System.Curl.Http.Curl
             using var session = new CurlEasySession();
             using var parser = new HttpResponseParser();
 
+            // Локальный blob клиентского сертификата — живёт до конца запроса.
+            ClientCertBlob? clientCertBlob = null;
+
             try
             {
                 await HttpRequestMapper.MapAsync(request, session, cancellationToken).ConfigureAwait(false);
                 ApplyTransportOptions(session, request.RequestUri);
                 ApplyCaBundle(session);
+
+                clientCertBlob = ApplyClientCertificates(session);
+
+                // Ставим ERRORBUFFER до Perform: при ошибке BuildException
+                // прочитает детали (например, точную причину TLS-хендшейка).
+                session.SetErrorBuffer();
 
                 session.SetWriteCallback(parser.WriteCallback, parser.WriteUserData);
                 session.SetHeaderCallback(parser.HeaderCallback, parser.HeaderUserData);
@@ -255,6 +262,10 @@ namespace System.Curl.Http.Curl
                     ex,
                     null);
             }
+            finally
+            {
+                clientCertBlob?.Dispose();
+            }
         }
 
         /// <summary>
@@ -270,6 +281,9 @@ namespace System.Curl.Http.Curl
             var parser = new HttpResponseParser(stream);
             var multi = new CurlMultiSession();
 
+            // Локальный blob клиентского сертификата — живёт до конца запроса.
+            ClientCertBlob? clientCertBlob = null;
+
             var streamCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             stream.Disposed += () =>
             {
@@ -282,7 +296,12 @@ namespace System.Curl.Http.Curl
                 ApplyTransportOptions(session, request.RequestUri);
                 ApplyCaBundle(session);
 
-                // Как curl.exe в parallel_transfers: PIPEWAIT=1.
+                clientCertBlob = ApplyClientCertificates(session);
+
+                // Ставим ERRORBUFFER до Perform: при ошибке BuildException
+                // прочитает детали (например, точную причину TLS-хендшейка).
+                session.SetErrorBuffer();
+
                 session.SetPipeWait(true);
 
                 session.SetWriteCallback(parser.WriteCallback, parser.WriteUserData);
@@ -308,6 +327,7 @@ namespace System.Curl.Http.Curl
                     var responseEmpty = BuildResponse(request, parsedEmpty, parsedEmpty.StatusCode);
                     CleanupStreaming(session, parser, multi);
                     streamCts.Dispose();
+                    clientCertBlob?.Dispose();
                     return responseEmpty;
                 }
 
@@ -350,6 +370,7 @@ namespace System.Curl.Http.Curl
                         {
                             CleanupStreaming(session, parser, multi);
                             streamCts.Dispose();
+                            clientCertBlob?.Dispose();
                         }
                     }, TaskScheduler.Default);
                 }
@@ -379,12 +400,11 @@ namespace System.Curl.Http.Curl
 
                     CleanupStreaming(session, parser, multi);
                     streamCts.Dispose();
+                    clientCertBlob?.Dispose();
                 }
 
                 var response = BuildResponseWithContent(request, parser.Response, statusCode, content);
 
-                // Дополнительное свойство: настоящий поток для стриминга
-                // (BCL ReadAsStreamAsync в net48 буферизует).
                 response.Stream = stream;
 
                 Logger.Trace(Category,
@@ -396,6 +416,7 @@ namespace System.Curl.Http.Curl
             {
                 CleanupStreaming(session, parser, multi);
                 streamCts.Dispose();
+                clientCertBlob?.Dispose();
                 Logger.Error(Category, "Ошибка libcurl при выполнении запроса (streaming).", ex);
                 throw new HttpRequestException(
                     $"Ошибка HTTP-запроса: {ex.Message}",
@@ -406,6 +427,7 @@ namespace System.Curl.Http.Curl
             {
                 CleanupStreaming(session, parser, multi);
                 streamCts.Dispose();
+                clientCertBlob?.Dispose();
                 throw;
             }
         }
@@ -447,8 +469,7 @@ namespace System.Curl.Http.Curl
         }
 
         /// <summary>
-        /// Извлекает <see cref="HttpCompletionOption"/> из запроса. Значение
-        /// устанавливается <see cref="HttpClient"/> через <see cref="HttpRequestOptions"/>.
+        /// Извлекает <see cref="HttpCompletionOption"/> из запроса.
         /// </summary>
         private static HttpCompletionOption GetCompletionOption(HttpRequestMessage request)
         {
@@ -465,6 +486,11 @@ namespace System.Curl.Http.Curl
         //  Применение конфигурации
         // ================================================================
 
+        /// <summary>
+        /// Применяет общие опции транспорта к сессии.
+        /// </summary>
+        /// <param name="session">Сессия libcurl.</param>
+        /// <param name="requestUri">URI запроса (для прокси).</param>
         private void ApplyTransportOptions(CurlEasySession session, Uri? requestUri)
         {
             session.SetFollowLocation(FollowLocation);
@@ -482,9 +508,13 @@ namespace System.Curl.Http.Curl
 
             ApplyProxy(session, requestUri);
             ApplyAuthentication(session, requestUri);
-            ApplyClientCertificates(session);
         }
 
+        /// <summary>
+        /// Применяет настройки прокси к сессии.
+        /// </summary>
+        /// <param name="session">Сессия libcurl.</param>
+        /// <param name="requestUri">URI запроса.</param>
         private void ApplyProxy(CurlEasySession session, Uri? requestUri)
         {
             if (!UseProxy)
@@ -528,6 +558,11 @@ namespace System.Curl.Http.Curl
             Logger.Trace(Category, $"Прокси применён: {proxyUrl}");
         }
 
+        /// <summary>
+        /// Применяет учётные данные сервера (Basic или Negotiate).
+        /// </summary>
+        /// <param name="session">Сессия libcurl.</param>
+        /// <param name="requestUri">URI запроса.</param>
         private void ApplyAuthentication(CurlEasySession session, Uri? requestUri)
         {
             if (UseDefaultCredentials)
@@ -542,6 +577,11 @@ namespace System.Curl.Http.Curl
             }
         }
 
+        /// <summary>
+        /// Разрешает URL прокси через <see cref="Proxy"/>.
+        /// </summary>
+        /// <param name="requestUri">URI запроса.</param>
+        /// <returns>URL прокси или <see langword="null"/>.</returns>
         private string? ResolveProxyUrl(Uri? requestUri)
         {
             if (Proxy != null && requestUri != null)
@@ -556,6 +596,11 @@ namespace System.Curl.Http.Curl
             return null;
         }
 
+        /// <summary>
+        /// Применяет учётные данные прокси.
+        /// </summary>
+        /// <param name="session">Сессия libcurl.</param>
+        /// <param name="requestUri">URI запроса.</param>
         private void ApplyProxyCredentials(CurlEasySession session, Uri? requestUri)
         {
             if (ProxyCredentials == null || requestUri == null)
@@ -577,6 +622,10 @@ namespace System.Curl.Http.Curl
             session.SetProxyAuth(authMask);
         }
 
+        /// <summary>
+        /// Применяет TLS-настройки HTTPS-прокси.
+        /// </summary>
+        /// <param name="session">Сессия libcurl.</param>
         private void ApplyProxyTlsOptions(CurlEasySession session)
         {
             if (ProxySslVersion.HasValue)
@@ -623,6 +672,11 @@ namespace System.Curl.Http.Curl
             }
         }
 
+        /// <summary>
+        /// Применяет учётные данные сервера (Basic).
+        /// </summary>
+        /// <param name="session">Сессия libcurl.</param>
+        /// <param name="requestUri">URI запроса.</param>
         private void ApplyCredentials(CurlEasySession session, Uri? requestUri)
         {
             if (Credentials == null || requestUri == null)
@@ -645,6 +699,10 @@ namespace System.Curl.Http.Curl
             Logger.Trace(Category, "Учётные данные сервера применены (Basic).");
         }
 
+        /// <summary>
+        /// Применяет учётные данные Windows (Negotiate).
+        /// </summary>
+        /// <param name="session">Сессия libcurl.</param>
         private void ApplyUseDefaultCredentials(CurlEasySession session)
         {
             if (!UseDefaultCredentials)
@@ -657,49 +715,58 @@ namespace System.Curl.Http.Curl
             Logger.Trace(Category, "Аутентификация Windows (Negotiate) включена.");
         }
 
-        private void ApplyClientCertificates(CurlEasySession session)
+        /// <summary>
+        /// Применяет клиентский сертификат (mTLS) к сессии.
+        /// Возвращает локальный <see cref="ClientCertBlob"/>, который
+        /// вызывающий обязан освободить после завершения запроса.
+        /// </summary>
+        /// <param name="session">Сессия libcurl.</param>
+        /// <returns>Blob или <see langword="null"/>, если сертификата нет.</returns>
+        private ClientCertBlob? ApplyClientCertificates(CurlEasySession session)
         {
-            var certificates = SslOptions?.ClientCertificates;
-            if (certificates == null || certificates.Count == 0)
+            X509Certificate2? cert;
+            lock (_sslOptionsLock)
             {
-                return;
-            }
-
-            X509Certificate2? cert = null;
-            foreach (var c in certificates)
-            {
-                if (c is X509Certificate2 x509 && x509.HasPrivateKey)
+                var certificates = SslOptions?.ClientCertificates;
+                if (certificates == null || certificates.Count == 0)
                 {
-                    cert = x509;
-                    break;
+                    return null;
+                }
+
+                cert = null;
+                foreach (var c in certificates)
+                {
+                    if (c is X509Certificate2 x509 && x509.HasPrivateKey)
+                    {
+                        cert = x509;
+                        break;
+                    }
                 }
             }
 
             if (cert == null)
             {
                 Logger.Warning(Category, "ClientCertificates заданы, но ни один не имеет приватного ключа.");
-                return;
+                return null;
             }
 
+            // Экспорт в PKCS#12 без пароля. Каждый запрос — свой blob,
+            // без общего состояния в handler'е (нет гонки/утечки).
             var pfx = cert.Export(X509ContentType.Pkcs12);
+            var blob = new ClientCertBlob(pfx);
 
-            _clientCertBlobHandle = GCHandle.Alloc(pfx, GCHandleType.Pinned);
-            var blob = new Curl_blob
-            {
-                data = _clientCertBlobHandle.AddrOfPinnedObject(),
-                len = (UIntPtr)(uint)pfx.Length,
-                flags = CURL_BLOB.NOCOPY,
-            };
-
-            _clientCertBlobPtr = Marshal.AllocHGlobal(Marshal.SizeOf<Curl_blob>());
-            Marshal.StructureToPtr(blob, _clientCertBlobPtr, false);
-
-            session.SetSslCertBlob(_clientCertBlobPtr);
+            session.SetSslCertBlob(blob.Ptr);
             session.SetSslCertType("P12");
 
             Logger.Trace(Category, $"Клиентский сертификат применён (PKCS#12, {pfx.Length} байт).");
+
+            return blob;
         }
 
+        /// <summary>
+        /// Применяет CA bundle из встроенных ресурсов.
+        /// </summary>
+        /// <param name="session">Сессия libcurl.</param>
         private static void ApplyCaBundle(CurlEasySession session)
         {
             var caBundlePath = Native.LibCurlLoader.GetCaBundlePath();
@@ -713,6 +780,11 @@ namespace System.Curl.Http.Curl
             }
         }
 
+        /// <summary>
+        /// Строит строку <c>Accept-Encoding</c> из <see cref="AutomaticDecompression"/>.
+        /// </summary>
+        /// <param name="methods">Методы декомпрессии.</param>
+        /// <returns>Строка или <see langword="null"/>.</returns>
         private static string? BuildAcceptEncoding(DecompressionMethods methods)
         {
             if (methods == DecompressionMethods.None)
@@ -739,6 +811,13 @@ namespace System.Curl.Http.Curl
         //  Сборка ответа
         // ================================================================
 
+        /// <summary>
+        /// Строит <see cref="HttpResponseMessage"/> с буферизованным телом.
+        /// </summary>
+        /// <param name="request">Исходный запрос.</param>
+        /// <param name="parsed">Распарсенный ответ.</param>
+        /// <param name="statusCode">HTTP-статус.</param>
+        /// <returns>Ответ.</returns>
         private static HttpResponseMessage BuildResponse(
             HttpRequestMessage request,
             ParsedHttpResponse parsed,
@@ -762,6 +841,14 @@ namespace System.Curl.Http.Curl
             return response;
         }
 
+        /// <summary>
+        /// Строит <see cref="HttpResponseMessage"/> с указанным телом.
+        /// </summary>
+        /// <param name="request">Исходный запрос.</param>
+        /// <param name="parsed">Распарсенный ответ.</param>
+        /// <param name="statusCode">HTTP-статус.</param>
+        /// <param name="content">Тело (или <see langword="null"/>).</param>
+        /// <returns>Ответ.</returns>
         private static HttpResponseMessage BuildResponseWithContent(
             HttpRequestMessage request,
             ParsedHttpResponse parsed,
@@ -789,9 +876,24 @@ namespace System.Curl.Http.Curl
                 MoveContentHeaders(response.Headers, content.Headers);
             }
 
+            // Trailing-заголовки (chunked trailers) — в отдельную коллекцию.
+            foreach (var trailer in parsed.TrailingHeaders)
+            {
+                foreach (var value in trailer.Value)
+                {
+                    response.TrailingHeaders.Add(trailer.Key, value);
+                }
+            }
+
             return response;
         }
 
+        /// <summary>
+        /// Переносит content-заголовки из <see cref="HttpResponseHeaders"/>
+        /// в <see cref="HttpContentHeaders"/>.
+        /// </summary>
+        /// <param name="source">Заголовки ответа.</param>
+        /// <param name="target">Заголовки тела.</param>
         private static void MoveContentHeaders(HttpResponseHeaders source, HttpContentHeaders target)
         {
             var contentHeaderNames = new[]
@@ -825,6 +927,11 @@ namespace System.Curl.Http.Curl
             }
         }
 
+        /// <summary>
+        /// Парсит версию HTTP из строки.
+        /// </summary>
+        /// <param name="version">Строка версии (например, <c>"1.1"</c>).</param>
+        /// <returns>Версия .NET.</returns>
         private static Version ParseHttpVersion(string version)
         {
             switch (version)
@@ -847,9 +954,67 @@ namespace System.Curl.Http.Curl
         /// <summary>
         /// Строит <see cref="CurlException"/> по коду libcurl.
         /// </summary>
+        /// <param name="operation">Имя операции.</param>
+        /// <param name="code">Код ошибки libcurl.</param>
+        /// <returns>Исключение.</returns>
         private static CurlException BuildCurlException(string operation, CURLcode code)
         {
             return new CurlException(operation, code, $"libcurl error: {code} ({(int)code})");
+        }
+
+        // ================================================================
+        //  ClientCertBlob — локальный blob сертификата
+        // ================================================================
+
+        /// <summary>
+        /// Локальный <c>curl_blob</c> для клиентского сертификата (mTLS).
+        /// Владеет pinned-буфером и неуправляемой памятью; освобождается
+        /// после завершения запроса. Изолирован от других запросов —
+        /// нет общего состояния в handler'е (нет гонки/утечки).
+        /// </summary>
+        private sealed class ClientCertBlob : IDisposable
+        {
+            private GCHandle _handle;
+            private IntPtr _ptr;
+
+            /// <summary>
+            /// Создаёт blob из PKCS#12-данных.
+            /// </summary>
+            /// <param name="pfx">PKCS#12-данные сертификата.</param>
+            public ClientCertBlob(byte[] pfx)
+            {
+                _handle = GCHandle.Alloc(pfx, GCHandleType.Pinned);
+
+                var blob = new Curl_blob
+                {
+                    data = _handle.AddrOfPinnedObject(),
+                    len = (UIntPtr)(uint)pfx.Length,
+                    flags = CURL_BLOB.NOCOPY,
+                };
+
+                _ptr = Marshal.AllocHGlobal(Marshal.SizeOf<Curl_blob>());
+                Marshal.StructureToPtr(blob, _ptr, false);
+            }
+
+            /// <summary>
+            /// Указатель на структуру <c>curl_blob</c>.
+            /// </summary>
+            public IntPtr Ptr => _ptr;
+
+            /// <inheritdoc />
+            public void Dispose()
+            {
+                if (_ptr != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(_ptr);
+                    _ptr = IntPtr.Zero;
+                }
+
+                if (_handle.IsAllocated)
+                {
+                    _handle.Free();
+                }
+            }
         }
 
         // ================================================================
@@ -859,17 +1024,8 @@ namespace System.Curl.Http.Curl
         /// <inheritdoc />
         protected override void Dispose(bool disposing)
         {
-            if (_clientCertBlobHandle.IsAllocated)
-            {
-                _clientCertBlobHandle.Free();
-            }
-
-            if (_clientCertBlobPtr != IntPtr.Zero)
-            {
-                Marshal.FreeHGlobal(_clientCertBlobPtr);
-                _clientCertBlobPtr = IntPtr.Zero;
-            }
-
+            // Локальные blob'ы освобождаются в SendBufferedAsync/SendStreamingAsync,
+            // общих ресурсов сертификатов в handler'е нет.
             base.Dispose(disposing);
         }
     }

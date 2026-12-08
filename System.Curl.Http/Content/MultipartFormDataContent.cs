@@ -124,16 +124,46 @@ namespace System.Curl.Http
             }
         }
 
+        /// <summary>
+        /// Экранирует и оборачивает значение в кавычки для <c>Content-Disposition</c>:
+        /// <c>"</c> → <c>\"</c>, <c>\r</c>/<c>\n</c> → пробел (RFC 6266/7230).
+        /// </summary>
+        /// <param name="value">Значение (имя поля или имя файла).</param>
+        /// <returns>Экранированное значение в кавычках.</returns>
         private static string QuoteIfNeeded(string value)
         {
-            // ContentDispositionHeaderValue.Name и .FileName ожидают строку в кавычках
-            // для корректной сериализации. Если кавычек нет — добавляем.
-            if (value.StartsWith("\"", StringComparison.Ordinal) && value.EndsWith("\"", StringComparison.Ordinal))
+            // Если уже в кавычках — снимаем, чтобы не было двойного экранирования.
+            if (value.Length >= 2 &&
+                value.StartsWith("\"", StringComparison.Ordinal) &&
+                value.EndsWith("\"", StringComparison.Ordinal))
             {
-                return value;
+                value = value.Substring(1, value.Length - 2);
             }
 
-            return "\"" + value + "\"";
+            // Экранируем: кавычка -> \", CR/LF -> пробел (недопустимы в заголовках).
+            var sb = new StringBuilder(value.Length + 2);
+            sb.Append('"');
+
+            foreach (var c in value)
+            {
+                switch (c)
+                {
+                    case '"':
+                        sb.Append("\\\"");
+                        break;
+                    case '\r':
+                    case '\n':
+                        // CR/LF в значении заголовка недопустимы (header injection).
+                        sb.Append(' ');
+                        break;
+                    default:
+                        sb.Append(c);
+                        break;
+                }
+            }
+
+            sb.Append('"');
+            return sb.ToString();
         }
     }
 

@@ -47,6 +47,14 @@ namespace System.Curl.Http
         /// <summary>
         /// Добавляет заголовок с несколькими значениями.
         /// </summary>
+        /// <param name="name">Имя заголовка.</param>
+        /// <param name="values">Значения заголовка.</param>
+        /// <exception cref="ArgumentNullException">
+        /// <paramref name="name"/> или <paramref name="values"/> равны <see langword="null"/>.
+        /// </exception>
+        /// <exception cref="ArgumentException">
+        /// Имя пустое или значение содержит недопустимые символы (CR/LF).
+        /// </exception>
         public void Add(string name, IEnumerable<string> values)
         {
             if (name == null)
@@ -75,6 +83,14 @@ namespace System.Curl.Http
                 if (value == null)
                 {
                     throw new ArgumentException("Значение заголовка не может быть null.", nameof(values));
+                }
+
+                // Защита от header injection: CR/LF в значении недопустимы.
+                if (value.IndexOf('\r') >= 0 || value.IndexOf('\n') >= 0)
+                {
+                    throw new ArgumentException(
+                        $"Значение заголовка '{name}' содержит недопустимые символы (CR/LF).",
+                        nameof(values));
                 }
 
                 list.Add(value);
@@ -195,8 +211,10 @@ namespace System.Curl.Http
 
         /// <summary>
         /// Возвращает единственное значение заголовка или <see langword="null"/>.
-        /// Бросает <see cref="InvalidOperationException"/>, если значений больше одного.
+        /// Если значений несколько — возвращает первое (как BCL <c>HttpHeaders</c>).
         /// </summary>
+        /// <param name="name">Имя заголовка.</param>
+        /// <returns>Первое значение или <see langword="null"/>.</returns>
         protected string? GetSingleValue(string name)
         {
             if (!_store.TryGetValue(name, out var list) || list.Count == 0)
@@ -204,12 +222,8 @@ namespace System.Curl.Http
                 return null;
             }
 
-            if (list.Count > 1)
-            {
-                throw new InvalidOperationException(
-                    $"Заголовок '{name}' содержит {list.Count} значений; ожидалось одно.");
-            }
-
+            // BCL-семантика: при нескольких значениях возвращаем первое,
+            // не бросаем (раньше был InvalidOperationException).
             return list[0];
         }
 

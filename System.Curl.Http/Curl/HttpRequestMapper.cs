@@ -190,26 +190,43 @@ namespace System.Curl.Http.Curl
         //  Тело запроса
         // ================================================================
 
+        /// <summary>
+        /// Применяет тело запроса: заголовки тела, Content-Length и данные.
+        /// </summary>
+        /// <param name="content">Тело запроса.</param>
+        /// <param name="session">Сессия libcurl.</param>
+        /// <param name="cancellationToken">Токен отмены.</param>
         private static async Task ApplyContentAsync(
             HttpContent content,
             CurlEasySession session,
             CancellationToken cancellationToken)
         {
-            // Заголовки тела (Content-Type, Content-Length, Content-Encoding и т.д.)
+            // Заголовки тела (Content-Type, Content-Length, Content-Encoding и т.д.).
+            // Content-Length может уже быть здесь — тогда вручную не добавляем.
+            var hasContentLength = false;
+
             foreach (var header in content.Headers)
             {
+                if (string.Equals(header.Key, "Content-Length", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasContentLength = true;
+                }
+
                 foreach (var value in header.Value)
                 {
                     session.AddHeader($"{header.Key}: {value}");
                 }
             }
 
-            // Content-Length: если известен — устанавливаем вручную,
-            // чтобы libcurl не пытался вычислять его сам через chunked.
-            var contentLength = content.GetContentLength();
-            if (contentLength.HasValue)
+            // Content-Length: если он не пришёл в заголовках тела, но известен —
+            // устанавливаем вручную, чтобы libcurl не вычислял его сам через chunked.
+            if (!hasContentLength)
             {
-                session.AddHeader($"Content-Length: {contentLength.Value}");
+                var contentLength = content.GetContentLength();
+                if (contentLength.HasValue)
+                {
+                    session.AddHeader($"Content-Length: {contentLength.Value}");
+                }
             }
 
             // Тело как массив байт. Для больших тел это может быть
