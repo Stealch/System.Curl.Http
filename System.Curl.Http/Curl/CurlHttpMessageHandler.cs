@@ -9,7 +9,9 @@ using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Curl.Http.Internal;
+using System.Curl.Http.Interop;
 using System.Curl.Http;
+using System.Runtime.InteropServices;
 
 namespace System.Curl.Http.Curl
 {
@@ -32,6 +34,9 @@ namespace System.Curl.Http.Curl
     {
         private const string Category = "CurlHttpMessageHandler";
         private const int DefaultMaxRedirs = 50;
+        private GCHandle _clientCertBlobHandle;
+        private IntPtr _clientCertBlobPtr = IntPtr.Zero;
+        private static readonly Delegates.curl_xferinfo_callback NoOpXferInfo = (clientp, dltotal, dlnow, ultotal, ulnow) => 0;
 
         // ================================================================
         //  Конфигурация транспорта
@@ -63,6 +68,92 @@ namespace System.Curl.Http.Curl
         public IWebProxy? Proxy { get; set; }
 
         /// <summary>
+        /// Список хостов, для которых прокси обходится. Через запятую.
+        /// </summary>
+        public string? NoProxyList { get; set; }
+
+        /// <summary>
+        /// Тип прокси (HTTP, HTTPS, SOCKS4, SOCKS5 и т.д.).
+        /// <see langword="null"/> — libcurl определит из схемы URL.
+        /// </summary>
+        public long? ProxyType { get; set; }
+
+        /// <summary>
+        /// Метод аутентификации на прокси (битовая маска из <see cref="CURLAUTH"/>).
+        /// <see langword="null"/> — libcurl использует значение по умолчанию.
+        /// </summary>
+        public long? ProxyAuth { get; set; }
+
+        /// <summary>
+        /// Pre-proxy (SOCKS-прокси перед HTTP-прокси).
+        /// </summary>
+        public string? PreProxy { get; set; }
+
+        /// <summary>
+        /// Версия TLS для HTTPS-прокси (см. <see cref="CURL_SSLVERSION"/>).
+        /// </summary>
+        public long? ProxySslVersion { get; set; }
+
+        /// <summary>
+        /// Проверять сертификат HTTPS-прокси. По умолчанию <see langword="true"/>.
+        /// </summary>
+        public bool ProxySslVerifyPeer { get; set; } = true;
+
+        /// <summary>
+        /// Проверять имя хоста в сертификате HTTPS-прокси. По умолчанию <see langword="true"/>.
+        /// </summary>
+        public bool ProxySslVerifyHost { get; set; } = true;
+
+        /// <summary>
+        /// Путь к CA bundle для проверки HTTPS-прокси.
+        /// </summary>
+        public string? ProxyCaBundle { get; set; }
+
+        /// <summary>
+        /// Директория с CA для проверки HTTPS-прокси.
+        /// </summary>
+        public string? ProxyCaPath { get; set; }
+
+        /// <summary>
+        /// Путь к клиентскому сертификату для mutual TLS на прокси.
+        /// </summary>
+        public string? ProxyClientCert { get; set; }
+
+        /// <summary>
+        /// Тип клиентского сертификата прокси (PEM, DER).
+        /// </summary>
+        public string? ProxyClientCertType { get; set; }
+
+        /// <summary>
+        /// Путь к приватному ключу клиентского сертификата прокси.
+        /// </summary>
+        public string? ProxyClientKey { get; set; }
+
+        /// <summary>
+        /// Тип приватного ключа прокси (PEM, DER).
+        /// </summary>
+        public string? ProxyClientKeyType { get; set; }
+
+        /// <summary>
+        /// Пароль к приватному ключу прокси.
+        /// </summary>
+        public string? ProxyKeyPassword { get; set; }
+
+        /// <summary>
+        /// Порт прокси (если не указан в URL).
+        /// </summary>
+        public long? ProxyPort { get; set; }
+
+        /// <summary>
+        /// Учётные данные для аутентификации на прокси.
+        /// </summary>
+        public ICredentials? ProxyCredentials { get; set; }
+
+        // ================================================================
+        //  Общая конфигурация
+        // ================================================================
+
+        /// <summary>
         /// Использовать учётные данные по умолчанию. Пока не поддерживается.
         /// </summary>
         public bool UseDefaultCredentials { get; set; }
@@ -92,8 +183,7 @@ namespace System.Curl.Http.Curl
         /// </summary>
         /// <remarks>
         /// <b>Пока не подключён к libcurl.</b> Свойство сохраняется для
-        /// совместимости с BCL, но фактически не вызывается. Для реальной
-        /// валидации через libcurl нужен отдельный механизм (CURLOPT_SSL_CTX_FUNCTION).
+        /// совместимости с BCL, но фактически не вызывается.
         /// </remarks>
         public Func<HttpRequestMessage, X509Certificate2?, X509Chain?, SslPolicyErrors, bool>? ServerCertificateCustomValidationCallback { get; set; }
 
@@ -113,39 +203,46 @@ namespace System.Curl.Http.Curl
                 throw new ArgumentNullException(nameof(request));
             }
 
+            // Решение о режиме принимает HttpClient через HttpCompletionOption,
+            // транспорт читает его из Options запроса.
+            var completionOption = GetCompletionOption(request);
+
+            if (completionOption == HttpCompletionOption.ResponseHeadersRead)
+            {
+                return await SendStreamingAsync(request, cancellationToken).ConfigureAwait(false);
+            }
+
+            return await SendBufferedAsync(request, cancellationToken).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Буферизующий путь (ResponseContentRead): тело целиком в памяти.
+        /// </summary>
+        private async Task<HttpResponseMessage> SendBufferedAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
             using var session = new CurlEasySession();
             using var parser = new HttpResponseParser();
 
             try
             {
-                // 1. Маппинг запроса в сессию.
                 await HttpRequestMapper.MapAsync(request, session, cancellationToken).ConfigureAwait(false);
-
-                // 2. Применение конфигурации транспорта.
-                ApplyTransportOptions(session);
-
-                // 3. Установка CA bundle из ресурсов.
+                ApplyTransportOptions(session, request.RequestUri);
                 ApplyCaBundle(session);
 
-                // 4. Установка callback'ов ответа.
                 session.SetWriteCallback(parser.WriteCallback, parser.WriteUserData);
                 session.SetHeaderCallback(parser.HeaderCallback, parser.HeaderUserData);
 
-                // 5. Выполнение запроса.
                 cancellationToken.ThrowIfCancellationRequested();
                 session.Perform();
 
-                // 6. Чтение статус-кода.
                 var statusCode = session.GetResponseCode();
-
-                // 7. Финализация парсера.
                 var parsed = parser.Complete();
-
-                // 8. Сборка HttpResponseMessage.
-                var response = BuildResponse(request, session, parsed, statusCode);
+                var response = BuildResponse(request, parsed, statusCode);
 
                 Logger.Trace(Category,
-                    $"Ответ получен: {statusCode} {parsed.ReasonPhrase}, " +
+                    $"Ответ получен (buffered): {statusCode} {parsed.ReasonPhrase}, " +
                     $"тело {parsed.Body.Length} байт.");
 
                 return response;
@@ -160,11 +257,215 @@ namespace System.Curl.Http.Curl
             }
         }
 
+        /// <summary>
+        /// Стриминговый путь (ResponseHeadersRead): возвращает ответ после
+        /// заголовков, тело читается потоком по мере поступления через multi.
+        /// </summary>
+        private async Task<HttpResponseMessage> SendStreamingAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            var session = new CurlEasySession();
+            var stream = new CurlResponseStream();
+            var parser = new HttpResponseParser(stream);
+            var multi = new CurlMultiSession();
+
+            var streamCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            stream.Disposed += () =>
+            {
+                try { streamCts.Cancel(); } catch { /* ignore */ }
+            };
+
+            try
+            {
+                await HttpRequestMapper.MapAsync(request, session, cancellationToken).ConfigureAwait(false);
+                ApplyTransportOptions(session, request.RequestUri);
+                ApplyCaBundle(session);
+
+                // Как curl.exe в parallel_transfers: PIPEWAIT=1.
+                session.SetPipeWait(true);
+
+                session.SetWriteCallback(parser.WriteCallback, parser.WriteUserData);
+                session.SetHeaderCallback(parser.HeaderCallback, parser.HeaderUserData);
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var performTask = Task.Run(
+                    () => multi.PerformAsync(session.Handle, streamCts.Token),
+                    CancellationToken.None);
+
+                var completed = await Task.WhenAny(parser.HeadersReady, performTask).ConfigureAwait(false);
+
+                if (completed == performTask && !parser.HeadersReady.IsCompleted)
+                {
+                    var code = await performTask.ConfigureAwait(false);
+                    if (code != CURLcode.CURLE_OK)
+                    {
+                        throw BuildCurlException("StreamingPerform", code);
+                    }
+
+                    var parsedEmpty = parser.Complete();
+                    var responseEmpty = BuildResponse(request, parsedEmpty, parsedEmpty.StatusCode);
+                    CleanupStreaming(session, parser, multi);
+                    streamCts.Dispose();
+                    return responseEmpty;
+                }
+
+                var statusCode = parser.Response.StatusCode;
+                var content = new StreamingHttpContent(stream);
+
+                if (!performTask.IsCompleted)
+                {
+                    _ = performTask.ContinueWith(t =>
+                    {
+                        try
+                        {
+                            if (t.IsFaulted)
+                            {
+                                var ex = t.Exception?.GetBaseException() ?? new HttpRequestException("Ошибка стриминга.");
+                                stream.SetException(ex);
+                            }
+                            else if (t.IsCanceled)
+                            {
+                                stream.SetException(new TaskCanceledException("Стриминг отменён."));
+                            }
+                            else
+                            {
+                                var code = t.Result;
+                                if (code != CURLcode.CURLE_OK)
+                                {
+                                    stream.SetException(BuildCurlException("StreamingPerform", code));
+                                }
+                                else
+                                {
+                                    parser.Complete();
+                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            stream.SetException(ex);
+                        }
+                        finally
+                        {
+                            CleanupStreaming(session, parser, multi);
+                            streamCts.Dispose();
+                        }
+                    }, TaskScheduler.Default);
+                }
+                else
+                {
+                    if (performTask.IsFaulted)
+                    {
+                        var ex = performTask.Exception?.GetBaseException() ?? new HttpRequestException("Ошибка стриминга.");
+                        stream.SetException(ex);
+                    }
+                    else if (performTask.IsCanceled)
+                    {
+                        stream.SetException(new TaskCanceledException("Стриминг отменён."));
+                    }
+                    else
+                    {
+                        var code = performTask.Result;
+                        if (code != CURLcode.CURLE_OK)
+                        {
+                            stream.SetException(BuildCurlException("StreamingPerform", code));
+                        }
+                        else
+                        {
+                            parser.Complete();
+                        }
+                    }
+
+                    CleanupStreaming(session, parser, multi);
+                    streamCts.Dispose();
+                }
+
+                var response = BuildResponseWithContent(request, parser.Response, statusCode, content);
+
+                // Дополнительное свойство: настоящий поток для стриминга
+                // (BCL ReadAsStreamAsync в net48 буферизует).
+                response.Stream = stream;
+
+                Logger.Trace(Category,
+                    $"Ответ получен (streaming): {statusCode} {parser.Response.ReasonPhrase}.");
+
+                return response;
+            }
+            catch (CurlException ex)
+            {
+                CleanupStreaming(session, parser, multi);
+                streamCts.Dispose();
+                Logger.Error(Category, "Ошибка libcurl при выполнении запроса (streaming).", ex);
+                throw new HttpRequestException(
+                    $"Ошибка HTTP-запроса: {ex.Message}",
+                    ex,
+                    null);
+            }
+            catch
+            {
+                CleanupStreaming(session, parser, multi);
+                streamCts.Dispose();
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Освобождает ресурсы стримингового пути. Вызывается ровно один раз.
+        /// </summary>
+        private static void CleanupStreaming(
+            CurlEasySession session,
+            HttpResponseParser parser,
+            CurlMultiSession multi)
+        {
+            try
+            {
+                multi.Dispose();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning(Category, "Ошибка при освобождении multi-сессии.", ex);
+            }
+
+            try
+            {
+                parser.Dispose();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning(Category, "Ошибка при освобождении парсера.", ex);
+            }
+
+            try
+            {
+                session.Dispose();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning(Category, "Ошибка при освобождении easy-сессии.", ex);
+            }
+        }
+
+        /// <summary>
+        /// Извлекает <see cref="HttpCompletionOption"/> из запроса. Значение
+        /// устанавливается <see cref="HttpClient"/> через <see cref="HttpRequestOptions"/>.
+        /// </summary>
+        private static HttpCompletionOption GetCompletionOption(HttpRequestMessage request)
+        {
+            var key = new HttpRequestOptionsKey<HttpCompletionOption>("System.Curl.Http.CompletionOption");
+            if (request.Options.TryGetValue(key, out var option))
+            {
+                return option;
+            }
+
+            return HttpCompletionOption.ResponseContentRead;
+        }
+
         // ================================================================
         //  Применение конфигурации
         // ================================================================
 
-        private void ApplyTransportOptions(CurlEasySession session)
+        private void ApplyTransportOptions(CurlEasySession session, Uri? requestUri)
         {
             session.SetFollowLocation(FollowLocation);
 
@@ -178,6 +479,225 @@ namespace System.Curl.Http.Curl
             {
                 session.SetAcceptEncoding(encoding!);
             }
+
+            ApplyProxy(session, requestUri);
+            ApplyAuthentication(session, requestUri);
+            ApplyClientCertificates(session);
+        }
+
+        private void ApplyProxy(CurlEasySession session, Uri? requestUri)
+        {
+            if (!UseProxy)
+            {
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(PreProxy))
+            {
+                session.SetPreProxy(PreProxy!);
+            }
+
+            var proxyUrl = ResolveProxyUrl(requestUri);
+            if (string.IsNullOrEmpty(proxyUrl))
+            {
+                return;
+            }
+
+            session.SetProxy(proxyUrl!);
+
+            if (ProxyType.HasValue)
+            {
+                session.SetProxyType(ProxyType.Value);
+            }
+
+            if (ProxyPort.HasValue)
+            {
+                session.SetProxyPort(ProxyPort.Value);
+            }
+
+            session.SetHttpProxyTunnel(true);
+
+            if (!string.IsNullOrEmpty(NoProxyList))
+            {
+                session.SetNoProxy(NoProxyList!);
+            }
+
+            ApplyProxyCredentials(session, requestUri);
+            ApplyProxyTlsOptions(session);
+
+            Logger.Trace(Category, $"Прокси применён: {proxyUrl}");
+        }
+
+        private void ApplyAuthentication(CurlEasySession session, Uri? requestUri)
+        {
+            if (UseDefaultCredentials)
+            {
+                ApplyUseDefaultCredentials(session);
+                return;
+            }
+
+            if (Credentials != null)
+            {
+                ApplyCredentials(session, requestUri);
+            }
+        }
+
+        private string? ResolveProxyUrl(Uri? requestUri)
+        {
+            if (Proxy != null && requestUri != null)
+            {
+                var proxyUri = Proxy.GetProxy(requestUri);
+                if (proxyUri != null)
+                {
+                    return proxyUri.ToString();
+                }
+            }
+
+            return null;
+        }
+
+        private void ApplyProxyCredentials(CurlEasySession session, Uri? requestUri)
+        {
+            if (ProxyCredentials == null || requestUri == null)
+            {
+                return;
+            }
+
+            var networkCredential = ProxyCredentials.GetCredential(requestUri, "Basic");
+            if (networkCredential == null)
+            {
+                return;
+            }
+
+            var user = networkCredential.UserName ?? string.Empty;
+            var password = networkCredential.Password ?? string.Empty;
+            session.SetProxyCredentials($"{user}:{password}");
+
+            var authMask = ProxyAuth ?? CURLAUTH.ANY;
+            session.SetProxyAuth(authMask);
+        }
+
+        private void ApplyProxyTlsOptions(CurlEasySession session)
+        {
+            if (ProxySslVersion.HasValue)
+            {
+                session.SetProxySslVersion(ProxySslVersion.Value);
+            }
+
+            session.SetProxySslVerifyPeer(ProxySslVerifyPeer);
+            session.SetProxySslVerifyHost(ProxySslVerifyHost);
+
+            if (!string.IsNullOrEmpty(ProxyCaBundle))
+            {
+                session.SetProxyCaBundle(ProxyCaBundle!);
+            }
+
+            if (!string.IsNullOrEmpty(ProxyCaPath))
+            {
+                session.SetProxyCaPath(ProxyCaPath!);
+            }
+
+            if (!string.IsNullOrEmpty(ProxyClientCert))
+            {
+                session.SetProxySslCert(ProxyClientCert!);
+
+                if (!string.IsNullOrEmpty(ProxyClientCertType))
+                {
+                    session.SetProxySslCertType(ProxyClientCertType!);
+                }
+            }
+
+            if (!string.IsNullOrEmpty(ProxyClientKey))
+            {
+                session.SetProxySslKey(ProxyClientKey!);
+
+                if (!string.IsNullOrEmpty(ProxyClientKeyType))
+                {
+                    session.SetProxySslKeyType(ProxyClientKeyType!);
+                }
+            }
+
+            if (!string.IsNullOrEmpty(ProxyKeyPassword))
+            {
+                session.SetProxyKeyPassword(ProxyKeyPassword!);
+            }
+        }
+
+        private void ApplyCredentials(CurlEasySession session, Uri? requestUri)
+        {
+            if (Credentials == null || requestUri == null)
+            {
+                return;
+            }
+
+            var networkCredential = Credentials.GetCredential(requestUri, "Basic");
+            if (networkCredential == null)
+            {
+                return;
+            }
+
+            var user = networkCredential.UserName ?? string.Empty;
+            var password = networkCredential.Password ?? string.Empty;
+
+            session.SetUserPwd($"{user}:{password}");
+            session.SetHttpAuth(CURLAUTH.BASIC);
+
+            Logger.Trace(Category, "Учётные данные сервера применены (Basic).");
+        }
+
+        private void ApplyUseDefaultCredentials(CurlEasySession session)
+        {
+            if (!UseDefaultCredentials)
+            {
+                return;
+            }
+
+            session.SetHttpAuth(CURLAUTH.NEGOTIATE);
+
+            Logger.Trace(Category, "Аутентификация Windows (Negotiate) включена.");
+        }
+
+        private void ApplyClientCertificates(CurlEasySession session)
+        {
+            var certificates = SslOptions?.ClientCertificates;
+            if (certificates == null || certificates.Count == 0)
+            {
+                return;
+            }
+
+            X509Certificate2? cert = null;
+            foreach (var c in certificates)
+            {
+                if (c is X509Certificate2 x509 && x509.HasPrivateKey)
+                {
+                    cert = x509;
+                    break;
+                }
+            }
+
+            if (cert == null)
+            {
+                Logger.Warning(Category, "ClientCertificates заданы, но ни один не имеет приватного ключа.");
+                return;
+            }
+
+            var pfx = cert.Export(X509ContentType.Pkcs12);
+
+            _clientCertBlobHandle = GCHandle.Alloc(pfx, GCHandleType.Pinned);
+            var blob = new Curl_blob
+            {
+                data = _clientCertBlobHandle.AddrOfPinnedObject(),
+                len = (UIntPtr)(uint)pfx.Length,
+                flags = CURL_BLOB.NOCOPY,
+            };
+
+            _clientCertBlobPtr = Marshal.AllocHGlobal(Marshal.SizeOf<Curl_blob>());
+            Marshal.StructureToPtr(blob, _clientCertBlobPtr, false);
+
+            session.SetSslCertBlob(_clientCertBlobPtr);
+            session.SetSslCertType("P12");
+
+            Logger.Trace(Category, $"Клиентский сертификат применён (PKCS#12, {pfx.Length} байт).");
         }
 
         private static void ApplyCaBundle(CurlEasySession session)
@@ -197,7 +717,6 @@ namespace System.Curl.Http.Curl
         {
             if (methods == DecompressionMethods.None)
             {
-                // Пустая строка означает «не запрашивать сжатие».
                 return string.Empty;
             }
 
@@ -222,35 +741,16 @@ namespace System.Curl.Http.Curl
 
         private static HttpResponseMessage BuildResponse(
             HttpRequestMessage request,
-            CurlEasySession session,
             ParsedHttpResponse parsed,
             long statusCode)
         {
-            var response = new HttpResponseMessage((HttpStatusCode)statusCode)
-            {
-                ReasonPhrase = parsed.ReasonPhrase,
-                RequestMessage = request,
-                Version = ParseHttpVersion(parsed.HttpVersion),
-            };
+            var response = BuildResponseWithContent(request, parsed, statusCode, null);
 
-            // Заголовки.
-            foreach (var header in parsed.Headers)
-            {
-                foreach (var value in header.Value)
-                {
-                    response.Headers.Add(header.Key, value);
-                }
-            }
-
-            // Тело.
             if (parsed.Body.Length > 0)
             {
                 var content = new ByteArrayContent(parsed.Body);
-
-                // Переносим Content-* заголовки из ответа в тело.
                 MoveContentHeaders(response.Headers, content.Headers);
 
-                // Если Content-Type не был установлен, но тело есть — считаем, что это бинарь.
                 if (content.Headers.ContentType == null)
                 {
                     content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
@@ -262,9 +762,38 @@ namespace System.Curl.Http.Curl
             return response;
         }
 
+        private static HttpResponseMessage BuildResponseWithContent(
+            HttpRequestMessage request,
+            ParsedHttpResponse parsed,
+            long statusCode,
+            HttpContent? content)
+        {
+            var response = new HttpResponseMessage((HttpStatusCode)statusCode)
+            {
+                ReasonPhrase = parsed.ReasonPhrase,
+                RequestMessage = request,
+                Version = ParseHttpVersion(parsed.HttpVersion),
+                Content = content,
+            };
+
+            foreach (var header in parsed.Headers)
+            {
+                foreach (var value in header.Value)
+                {
+                    response.Headers.Add(header.Key, value);
+                }
+            }
+
+            if (content != null)
+            {
+                MoveContentHeaders(response.Headers, content.Headers);
+            }
+
+            return response;
+        }
+
         private static void MoveContentHeaders(HttpResponseHeaders source, HttpContentHeaders target)
         {
-            // Заголовки, которые относятся к телу, а не к ответу.
             var contentHeaderNames = new[]
             {
                 "Content-Type",
@@ -315,6 +844,14 @@ namespace System.Curl.Http.Curl
             }
         }
 
+        /// <summary>
+        /// Строит <see cref="CurlException"/> по коду libcurl.
+        /// </summary>
+        private static CurlException BuildCurlException(string operation, CURLcode code)
+        {
+            return new CurlException(operation, code, $"libcurl error: {code} ({(int)code})");
+        }
+
         // ================================================================
         //  Освобождение
         // ================================================================
@@ -322,10 +859,17 @@ namespace System.Curl.Http.Curl
         /// <inheritdoc />
         protected override void Dispose(bool disposing)
         {
-            // Ресурсов, требующих освобождения, нет: сессия и парсер
-            // освобождаются через using в SendAsync.
-            // Базовая реализация установит флаг _disposed и защитит
-            // от повторного вызова.
+            if (_clientCertBlobHandle.IsAllocated)
+            {
+                _clientCertBlobHandle.Free();
+            }
+
+            if (_clientCertBlobPtr != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(_clientCertBlobPtr);
+                _clientCertBlobPtr = IntPtr.Zero;
+            }
+
             base.Dispose(disposing);
         }
     }
