@@ -33,6 +33,7 @@ namespace System.Curl.Http
         private readonly HashSet<CancellationTokenSource> _pendingRequests = new HashSet<CancellationTokenSource>();
         private HttpRequestHeaders? _defaultRequestHeaders;
         private bool _disposed;
+        private TimeSpan _timeout;
 
         /// <summary>
         /// Создаёт клиент с обработчиком по умолчанию
@@ -87,8 +88,28 @@ namespace System.Curl.Http
         /// </summary>
         /// <remarks>
         /// <see cref="System.Threading.Timeout.InfiniteTimeSpan"/> отключает таймаут.
+        /// Допустимые значения: положительный <see cref="TimeSpan"/> или
+        /// <see cref="System.Threading.Timeout.InfiniteTimeSpan"/>.
         /// </remarks>
-        public TimeSpan Timeout { get; set; }
+        /// <exception cref="ArgumentOutOfRangeException">
+        /// Значение не положительное и не <see cref="System.Threading.Timeout.InfiniteTimeSpan"/>.
+        /// </exception>
+        public TimeSpan Timeout
+        {
+            get => _timeout;
+            set
+            {
+                if (value != System.Threading.Timeout.InfiniteTimeSpan && value <= TimeSpan.Zero)
+                {
+                    throw new ArgumentOutOfRangeException(
+                        nameof(value),
+                        value,
+                        "Timeout должен быть положительным или Timeout.InfiniteTimeSpan.");
+                }
+
+                _timeout = value;
+            }
+        }
 
         /// <summary>
         /// Максимальный размер буфера тела ответа. По умолчанию <see cref="int.MaxValue"/>.
@@ -504,6 +525,14 @@ namespace System.Curl.Http
             }
         }
 
+        /// <summary>
+        /// Применяет <see cref="BaseAddress"/> к запросу: устанавливает URI,
+        /// если он не задан, или разрешает относительный URI.
+        /// </summary>
+        /// <param name="request">HTTP-запрос.</param>
+        /// <exception cref="InvalidOperationException">
+        /// URI не задан, и <see cref="BaseAddress"/> не установлен.
+        /// </exception>
         private void PrepareRequestMessage(HttpRequestMessage request)
         {
             if (request.RequestUri == null)
@@ -514,10 +543,8 @@ namespace System.Curl.Http
                         "URI запроса не задан, и BaseAddress не установлен.");
                 }
 
-                // Оставляем RequestUri == null: транспорт получит BaseAddress отдельно.
-                // (На практике HttpClient требует URI в запросе; здесь
-                // мы просто полагаемся на то, что пользователь передаст
-                // абсолютный URI или BaseAddress.)
+                // BCL-семантика: если URI не задан, используется BaseAddress.
+                request.RequestUri = BaseAddress;
                 return;
             }
 
