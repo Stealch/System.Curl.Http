@@ -140,15 +140,20 @@ namespace System.Curl.Http.Native
         /// Возвращает путь к сессионной папке. Требует предварительного вызова
         /// <see cref="EnsureLoaded"/>.
         /// </summary>
+        /// <returns>Путь к сессионной папке.</returns>
+        /// <exception cref="InvalidOperationException">
+        /// Сессионная папка не создана (не вызван <see cref="EnsureLoaded"/>).
+        /// </exception>
         public static string GetTempFolderPath()
         {
-            if (string.IsNullOrEmpty(_tempFolderPath))
+            var path = _tempFolderPath;
+            if (path == null)
             {
                 throw new InvalidOperationException(
                     "Сессионная папка не создана. Вызовите LibCurlLoader.EnsureLoaded().");
             }
 
-            return _tempFolderPath;
+            return path;
         }
 
         /// <summary>
@@ -171,6 +176,9 @@ namespace System.Curl.Http.Native
         //  Внутренняя реализация
         // ================================================================
 
+        /// <summary>
+        /// Создаёт уникальную сессионную папку в <c>%TEMP%</c>.
+        /// </summary>
         private static void CreateSessionFolder()
         {
             var timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
@@ -179,6 +187,13 @@ namespace System.Curl.Http.Native
             Directory.CreateDirectory(_tempFolderPath);
         }
 
+        /// <summary>
+        /// Распаковывает libcurl (x86/x64 по разрядности процесса) и CA bundle
+        /// из встроенных ресурсов в сессионную папку.
+        /// </summary>
+        /// <exception cref="DllNotFoundException">
+        /// Целевая DLL не найдена во встроенных ресурсах.
+        /// </exception>
         private static void ExtractEmbeddedResources()
         {
             var assembly = Assembly.GetExecutingAssembly();
@@ -199,14 +214,17 @@ namespace System.Curl.Http.Native
                     $"Доступные ресурсы: {string.Join(", ", allResources)}");
             }
 
-            _tempDllPath = Path.Combine(_tempFolderPath!, targetDllName);
+            var folderPath = _tempFolderPath
+                ?? throw new InvalidOperationException("Сессионная папка не создана.");
+
+            _tempDllPath = Path.Combine(folderPath, targetDllName);
             ExtractResourceToFile(assembly, dllResourceName, _tempDllPath);
 
             const string caBundleResourceName = "curl-ca-bundle.crt";
             var caResourceName = FindResourceBySuffix(allResources, caBundleResourceName);
             if (caResourceName != null)
             {
-                _tempCaBundlePath = Path.Combine(_tempFolderPath!, caBundleResourceName);
+                _tempCaBundlePath = Path.Combine(folderPath, caBundleResourceName);
                 ExtractResourceToFile(assembly, caResourceName, _tempCaBundlePath);
             }
             else
@@ -215,6 +233,12 @@ namespace System.Curl.Http.Native
             }
         }
 
+        /// <summary>
+        /// Ищет ресурс по суффиксу имени (например, <c>.libcurl-x86.dll</c>).
+        /// </summary>
+        /// <param name="resources">Список имён ресурсов.</param>
+        /// <param name="suffix">Суффикс (имя файла).</param>
+        /// <returns>Полное имя ресурса или <see langword="null"/>.</returns>
         private static string? FindResourceBySuffix(string[] resources, string suffix)
         {
             var dotSuffix = "." + suffix;
@@ -230,6 +254,15 @@ namespace System.Curl.Http.Native
             return null;
         }
 
+        /// <summary>
+        /// Извлекает встроенный ресурс в файл.
+        /// </summary>
+        /// <param name="assembly">Сборка с ресурсом.</param>
+        /// <param name="resourceName">Имя ресурса.</param>
+        /// <param name="targetPath">Целевой путь.</param>
+        /// <exception cref="FileNotFoundException">
+        /// Поток ресурса не открылся.
+        /// </exception>
         private static void ExtractResourceToFile(Assembly assembly, string resourceName, string targetPath)
         {
             using var resourceStream = assembly.GetManifestResourceStream(resourceName);
@@ -245,19 +278,25 @@ namespace System.Curl.Http.Native
             Logger.Trace(Category, $"Ресурс '{resourceName}' → '{targetPath}' ({new FileInfo(targetPath).Length} байт).");
         }
 
+        /// <summary>
+        /// Загружает нативную библиотеку через <c>LoadLibrary</c>.
+        /// </summary>
+        /// <exception cref="FileNotFoundException">DLL не найдена.</exception>
+        /// <exception cref="DllNotFoundException">LoadLibrary вернула ошибку.</exception>
         private static void LoadNativeLibrary()
         {
-            if (string.IsNullOrEmpty(_tempDllPath) || !File.Exists(_tempDllPath))
+            var dllPath = _tempDllPath;
+            if (dllPath == null || !File.Exists(dllPath))
             {
-                throw new FileNotFoundException($"DLL не найдена: {_tempDllPath}");
+                throw new FileNotFoundException($"DLL не найдена: {dllPath}");
             }
 
-            var handle = LoadLibrary(_tempDllPath);
+            var handle = LoadLibrary(dllPath);
             if (handle == IntPtr.Zero)
             {
                 var error = Marshal.GetLastWin32Error();
                 throw new DllNotFoundException(
-                    $"LoadLibrary не смогла загрузить '{_tempDllPath}' (Win32 error {error}).");
+                    $"LoadLibrary не смогла загрузить '{dllPath}' (Win32 error {error}).");
             }
 
             _handle = handle;

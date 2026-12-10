@@ -17,7 +17,6 @@
     /// с оригинальными именами и значениями для совместимости.
     /// </para>
     /// </remarks>
-
     [System.Diagnostics.CodeAnalysis.SuppressMessage(
         "Roslynator",
         "RCS1154:Sort enum members",
