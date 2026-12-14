@@ -36,12 +36,7 @@
 ## 📦 Установка
 
 1. Добавьте ссылку на `System.Curl.Http.dll` или установите NuGet-пакет.
-2. Убедитесь, что в проекте установлены следующие зависимости (если не используются встроенные пакеты):
-   - `System.Memory`
-   - `System.Buffers`
-   - `System.Numerics.Vectors`
-   - `System.Runtime.CompilerServices.Unsafe`
-   - `System.Threading.Tasks.Extensions`
+2. Отдельные NuGet-пакеты **не требуются**: `System.Memory`, `System.Buffers`, `System.Numerics.Vectors`, `System.Runtime.CompilerServices.Unsafe`, `System.Threading.Tasks.Extensions` уже объединены в `System.Curl.Http.dll` (ILRepack).
 
 > 💡 **Удобство:** Нативные библиотеки (`libcurl-x64.dll`, `libcurl-x86.dll`) и CA-бандл (`curl-ca-bundle.crt`) встроены в сборку как `EmbeddedResource`. Они автоматически распаковываются во временную директорию при первом обращении, ничего дополнительно скачивать не нужно.
 
@@ -208,7 +203,7 @@ using var client = new HttpClient(handler);
 
 * `HttpClient`, `HttpMessageHandler`, `HttpClientHandler`
 * `SocketsHttpHandler` *(заглушка для совместимости кода)*
-* `HttpRequestMessage`, `HttpResponseMessage`
+* `HttpRequestMessage`, `HttpResponseMessage` (включая доп. свойство `Stream` для настоящего стриминга)
 * `HttpContent` и наследники (`StringContent`, `ByteArrayContent`, `StreamContent`, `FormUrlEncodedContent`, `MultipartFormDataContent`)
 * `HttpRequestHeaders`, `HttpResponseHeaders`, `HttpContentHeaders`
 * `HttpRequestOptions`, `HttpRequestOptionsKey<T>`
@@ -267,13 +262,10 @@ using var client = new HttpClient(handler);
 Для включения детального логирования:
 
 ```csharp
-using System.Curl.Http;
+using System.Curl.Http.Internal; // Logger, LogLevel
 
-// Включение максимального уровня детализации
-Logger.CurrentLevel = LogLevel.Trace;
-
-// Опционально: запись лога в файл (создается рядом с System.Curl.Http.dll)
-Logger.EnableFileLogging();
+Logger.CurrentLevel = LogLevel.Trace; // Trace — максимальная детализация
+Logger.EnableFileLogging();           // файл System.Curl.Http.log рядом с DLL
 ```
 
 ---
@@ -285,11 +277,12 @@ Logger.EnableFileLogging();
 | **HTTP/2** | ✅ | Поддерживается через `libcurl` (`CURL_HTTP_VERSION_2TLS`). |
 | **HTTP/3 (QUIC)** | ❌ | Нет стабильной сборки `libcurl` с QUIC под Windows 7. |
 | **Прокси** | ✅ | HTTP, HTTPS, SOCKS4, SOCKS4a, SOCKS5, SOCKS5h. Pre-proxy (цепочка SOCKS → HTTP), аутентификация (`Basic`, `NTLM`, `Negotiate`, `Bearer`, `AWS SigV4`), обход по списку `NoProxy`, отдельные TLS-настройки для HTTPS-прокси, клиентские сертификаты для прокси. |
+| **NoProxyList** | ⚠️ | Не проброшен в `HttpClientHandler` (есть только во внутреннем `CurlHttpMessageHandler`). |
 | **Credentials (сервер)** | ✅ | `Credentials` (Basic) и `UseDefaultCredentials` (Negotiate / SPNEGO / Kerberos через SSPI) проброшены в `libcurl`. |
 | **Client Certificates (mTLS к серверу)** | ✅ | `SslOptions.ClientCertificates` — экспорт `X509Certificate2` в PKCS#12, передача через `CURLOPT_SSLCERT_BLOB` + `CURLOPT_SSLCERTTYPE = "P12"`. |
 | **Стриминг ответа** | ✅ | `HttpCompletionOption.ResponseHeadersRead` Настоящий async-стриминг через `curl_multi_*` |
 | **CancelPendingRequests** | ✅ | Отменяет все активные запросы (отслеживание `CancellationTokenSource` на уровне `HttpClient`). Отмена конкретного запроса — через `CancellationToken`. |
-| **ServerCertificateCustomValidationCallback** | ⚠️ | Сохраняется для совместимости API, но пока не подключён к валидации `libcurl`. |
+| **ServerCertificateCustomValidationCallback** | ⚠️ | Сохраняется для совместимости API, но не подключён к валидации `libcurl` (требует динамического OpenSSL; отложено). |
 
 ---
 
@@ -297,6 +290,7 @@ Logger.EnableFileLogging();
 
 Если вы хотите самостоятельно пересобрать нативные компоненты, `libcurl-x64.dll` / `libcurl-x86.dll` должны быть скомпилированы со следующими флагами:
 
+- **libcurl:** 8.15 (x86/x64) — встроенные сборки.
 - **Crypto Backend:** OpenSSL 3.x (или совместимым).
 - **TLS:** Обязательная поддержка TLS 1.2 и TLS 1.3.
 - **HTTP:** Поддержка HTTP/2 через `nghttp2`.
