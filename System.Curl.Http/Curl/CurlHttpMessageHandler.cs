@@ -38,6 +38,9 @@ namespace System.Curl.Http.Curl
         // Lock для доступа к SslOptions (сертификаты могут меняться извне).
         private readonly object _sslOptionsLock = new object();
 
+        // xferinfo-callback для отмены Perform (static — не собирается GC).
+        private static readonly Delegates.curl_xferinfo_callback XferInfoCallback = OnXferInfo;
+
         // ================================================================
         //  Конфигурация транспорта
         // ================================================================
@@ -226,6 +229,9 @@ namespace System.Curl.Http.Curl
             // Локальный blob клиентского сертификата — живёт до конца запроса.
             ClientCertBlob? clientCertBlob = null;
 
+            // Scope на CancellationToken для xferinfo-отмены (живёт до конца запроса).
+            var ctScope = GCHandleScope.Alloc(cancellationToken);
+
             try
             {
                 await HttpRequestMapper.MapAsync(request, session, cancellationToken).ConfigureAwait(false);
@@ -237,6 +243,9 @@ namespace System.Curl.Http.Curl
                 // Ставим ERRORBUFFER до Perform: при ошибке BuildException
                 // прочитает детали (например, точную причину TLS-хендшейка).
                 session.SetErrorBuffer();
+
+                // xferinfo-отмена: прерывает Perform при отмене CancellationToken.
+                session.SetXferInfoCallback(XferInfoCallback, ctScope.Handle);
 
                 session.SetWriteCallback(parser.WriteCallback, parser.WriteUserData);
                 session.SetHeaderCallback(parser.HeaderCallback, parser.HeaderUserData);
@@ -256,6 +265,13 @@ namespace System.Curl.Http.Curl
             }
             catch (CurlException ex)
             {
+                // Отмена через xferinfo → CURLE_ABORTED_BY_CALLBACK (42).
+                // Пробрасываем как OperationCanceledException, если токен отменён.
+                if (ex.Code == CURLcode.CURLE_ABORTED_BY_CALLBACK && cancellationToken.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException(cancellationToken);
+                }
+
                 Logger.Error(Category, "Ошибка libcurl при выполнении запроса.", ex);
                 throw new HttpRequestException(
                     $"Ошибка HTTP-запроса: {ex.Message}",
@@ -264,6 +280,7 @@ namespace System.Curl.Http.Curl
             }
             finally
             {
+                ctScope.Dispose();
                 clientCertBlob?.Dispose();
             }
         }
@@ -960,6 +977,28 @@ namespace System.Curl.Http.Curl
         private static CurlException BuildCurlException(string operation, CURLcode code)
         {
             return new CurlException(operation, code, $"libcurl error: {code} ({(int)code})");
+        }
+
+        /// <summary>
+        /// xferinfo-callback: прерывает <c>Perform</c>, если <see cref="CancellationToken"/>
+        /// (переданный через <c>CURLOPT_XFERINFODATA</c>) отменён.
+        /// </summary>
+        /// <returns><c>0</c> — продолжить, <c>1</c> — прервать (<c>CURLE_ABORTED_BY_CALLBACK</c>).</returns>
+        private static int OnXferInfo(IntPtr clientp, long dltotal, long dlnow, long ultotal, long ulnow)
+        {
+            if (clientp == IntPtr.Zero)
+            {
+                return 0;
+            }
+
+            var handle = GCHandle.FromIntPtr(clientp);
+            if (handle.Target is CancellationToken ct && ct.IsCancellationRequested)
+            {
+                Logger.Trace(Category, "[xferinfo] cancellation requested — aborting Perform");
+                return 1; // abort → CURLE_ABORTED_BY_CALLBACK
+            }
+
+            return 0;
         }
 
         // ================================================================

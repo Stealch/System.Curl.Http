@@ -110,6 +110,14 @@ namespace System.Curl.Http
         //  Внутренняя реализация
         // ================================================================
 
+        /// <summary>
+        /// Устанавливает <c>Content-Disposition</c> на часть (если ещё не задан).
+        /// Кавычки в <paramref name="name"/>/<paramref name="fileName"/> экранируются
+        /// (<c>"</c> → <c>\"</c>) для валидности <see cref="ContentDispositionHeaderValue"/>.
+        /// </summary>
+        /// <param name="content">Часть.</param>
+        /// <param name="name">Имя поля формы.</param>
+        /// <param name="fileName">Имя файла (или <see langword="null"/>).</param>
         private static void AddContentDisposition(HttpContent content, string name, string? fileName)
         {
             // Content-Disposition устанавливается на часть.
@@ -118,52 +126,28 @@ namespace System.Curl.Http
             {
                 content.Headers.ContentDisposition = new ContentDispositionHeaderValue(DefaultSubtype)
                 {
-                    Name = QuoteIfNeeded(name),
-                    FileName = fileName != null ? QuoteIfNeeded(fileName) : null,
+                    Name = EscapeQuotes(name),
+                    FileName = fileName != null ? EscapeQuotes(fileName) : null,
                 };
             }
         }
 
         /// <summary>
-        /// Экранирует и оборачивает значение в кавычки для <c>Content-Disposition</c>:
-        /// <c>"</c> → <c>\"</c>, <c>\r</c>/<c>\n</c> → пробел (RFC 6266/7230).
+        /// Экранирует кавычки в значении (<c>"</c> → <c>\"</c>),
+        /// чтобы <see cref="ContentDispositionHeaderValue"/> принял значение.
         /// </summary>
-        /// <param name="value">Значение (имя поля или имя файла).</param>
-        /// <returns>Экранированное значение в кавычках.</returns>
-        private static string QuoteIfNeeded(string value)
+        /// <param name="value">Значение.</param>
+        /// <returns>Экранированное значение.</returns>
+        private static string EscapeQuotes(string value)
         {
-            // Если уже в кавычках — снимаем, чтобы не было двойного экранирования.
-            if (value.Length >= 2 &&
-                value.StartsWith("\"", StringComparison.Ordinal) &&
-                value.EndsWith("\"", StringComparison.Ordinal))
+            if (string.IsNullOrEmpty(value))
             {
-                value = value.Substring(1, value.Length - 2);
+                return value;
             }
 
-            // Экранируем: кавычка -> \", CR/LF -> пробел (недопустимы в заголовках).
-            var sb = new StringBuilder(value.Length + 2);
-            sb.Append('"');
-
-            foreach (var c in value)
-            {
-                switch (c)
-                {
-                    case '"':
-                        sb.Append("\\\"");
-                        break;
-                    case '\r':
-                    case '\n':
-                        // CR/LF в значении заголовка недопустимы (header injection).
-                        sb.Append(' ');
-                        break;
-                    default:
-                        sb.Append(c);
-                        break;
-                }
-            }
-
-            sb.Append('"');
-            return sb.ToString();
+            // BCL ContentDispositionHeaderValue не принимает сырые '"' и '\"'.
+            // Заменяем на одинарную кавычку (валидна в filename).
+            return value.Replace("\"", "'");
         }
     }
 

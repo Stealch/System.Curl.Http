@@ -123,6 +123,8 @@ namespace System.Curl.Http.Curl
         /// Устанавливает тело POST-запроса из массива байт. Массив фиксируется
         /// в памяти до <see cref="Dispose"/>.
         /// </summary>
+        /// <param name="data">Тело запроса.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="data"/> равен <see langword="null"/>.</exception>
         public void SetPostData(byte[] data)
         {
             ThrowIfDisposed();
@@ -137,13 +139,20 @@ namespace System.Curl.Http.Curl
 
             _pinnedPostData = GCHandleScope.Pin(data);
 
+            Logger.Trace(Category,
+                $"[setpostdata] body.Length = {data.Length}, pinned handle = 0x{_pinnedPostData.Handle.ToInt64():X}");
+
             CheckResult(
                 NativeMethods.Curl_easy_setopt(_handle, CURLoption.CURLOPT_POSTFIELDS, _pinnedPostData.Handle),
                 "SetPostDataPointer");
 
+            Logger.Trace(Category, "[setpostdata] POSTFIELDS set");
+
             CheckResult(
                 NativeMethods.Curl_easy_setopt(_handle, CURLoption.CURLOPT_POSTFIELDSIZE, (long)data.Length),
                 "SetPostDataSize");
+
+            Logger.Trace(Category, $"[setpostdata] POSTFIELDSIZE = {data.Length}");
         }
 
         /// <summary>
