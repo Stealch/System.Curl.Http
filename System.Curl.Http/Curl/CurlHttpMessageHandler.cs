@@ -251,7 +251,11 @@ namespace System.Curl.Http.Curl
                 session.SetHeaderCallback(parser.HeaderCallback, parser.HeaderUserData);
 
                 cancellationToken.ThrowIfCancellationRequested();
-                session.Perform();
+
+                // Perform — синхронный (curl_easy_perform), поэтому в Task.Run,
+                // чтобы не блокировать вызывающий поток (иначе параллельные запросы
+                // выполняются последовательно и CancelPendingRequests не видит активных).
+                await Task.Run(() => session.Perform(), cancellationToken).ConfigureAwait(false);
 
                 var statusCode = session.GetResponseCode();
                 var parsed = parser.Complete();
@@ -988,14 +992,26 @@ namespace System.Curl.Http.Curl
         {
             if (clientp == IntPtr.Zero)
             {
+                Logger.Trace(Category, "[xferinfo] clientp == Zero");
                 return 0;
             }
 
             var handle = GCHandle.FromIntPtr(clientp);
-            if (handle.Target is CancellationToken ct && ct.IsCancellationRequested)
+            if (handle.Target is CancellationToken ct)
             {
-                Logger.Trace(Category, "[xferinfo] cancellation requested — aborting Perform");
-                return 1; // abort → CURLE_ABORTED_BY_CALLBACK
+                Logger.Trace(Category,
+                    $"[xferinfo] ct.IsCancellationRequested = {ct.IsCancellationRequested}");
+
+                if (ct.IsCancellationRequested)
+                {
+                    Logger.Trace(Category, "[xferinfo] cancellation requested — aborting Perform");
+                    return 1; // abort → CURLE_ABORTED_BY_CALLBACK
+                }
+            }
+            else
+            {
+                Logger.Trace(Category,
+                    $"[xferinfo] handle.Target = {handle.Target?.GetType().Name ?? "null"} (expected CancellationToken)");
             }
 
             return 0;

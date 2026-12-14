@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Net.Http.Headers;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Curl.Http.Internal;
 
 namespace System.Curl.Http
 {
@@ -184,10 +185,10 @@ namespace System.Curl.Http
             }
             catch (OperationCanceledException) when (
                 timeoutCts?.IsCancellationRequested == true &&
-                !cancellationToken.IsCancellationRequested &&
-                !requestCts.IsCancellationRequested)
+                !cancellationToken.IsCancellationRequested)
             {
-                // Отмена по таймауту, а не пользователем и не CancelPendingRequests.
+                // Отмена по таймауту (timeoutCts), а не пользователем (cancellationToken).
+                // requestCts — linked с timeoutCts, поэтому тоже отменён; его не проверяем.
                 throw new TaskCanceledException(
                     $"Запрос превысил таймаут {Timeout}.",
                     new TimeoutException());
@@ -454,11 +455,18 @@ namespace System.Curl.Http
                 _pendingRequests.CopyTo(pending);
             }
 
+            System.Curl.Http.Internal.Logger.Trace(
+                "HttpClient",
+                $"[cancelpending] active = {pending.Length}");
+
             foreach (var cts in pending)
             {
                 try
                 {
                     cts.Cancel();
+                    System.Curl.Http.Internal.Logger.Trace(
+                        "HttpClient",
+                        "[cancelpending] cts.Cancel() called");
                 }
                 catch (ObjectDisposedException)
                 {
@@ -510,6 +518,9 @@ namespace System.Curl.Http
             lock (_pendingLock)
             {
                 _pendingRequests.Add(cts);
+                Logger.Trace(
+                    "HttpClient",
+                    $"[registerpending] added, total = {_pendingRequests.Count}");
             }
         }
 
