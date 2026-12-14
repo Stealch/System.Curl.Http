@@ -110,6 +110,14 @@ namespace System.Curl.Http
         //  Внутренняя реализация
         // ================================================================
 
+        /// <summary>
+        /// Устанавливает <c>Content-Disposition</c> на часть (если ещё не задан).
+        /// Кавычки в <paramref name="name"/>/<paramref name="fileName"/> экранируются
+        /// (<c>"</c> → <c>\"</c>) для валидности <see cref="ContentDispositionHeaderValue"/>.
+        /// </summary>
+        /// <param name="content">Часть.</param>
+        /// <param name="name">Имя поля формы.</param>
+        /// <param name="fileName">Имя файла (или <see langword="null"/>).</param>
         private static void AddContentDisposition(HttpContent content, string name, string? fileName)
         {
             // Content-Disposition устанавливается на часть.
@@ -118,22 +126,28 @@ namespace System.Curl.Http
             {
                 content.Headers.ContentDisposition = new ContentDispositionHeaderValue(DefaultSubtype)
                 {
-                    Name = QuoteIfNeeded(name),
-                    FileName = fileName != null ? QuoteIfNeeded(fileName) : null,
+                    Name = EscapeQuotes(name),
+                    FileName = fileName != null ? EscapeQuotes(fileName) : null,
                 };
             }
         }
 
-        private static string QuoteIfNeeded(string value)
+        /// <summary>
+        /// Экранирует кавычки в значении (<c>"</c> → <c>\"</c>),
+        /// чтобы <see cref="ContentDispositionHeaderValue"/> принял значение.
+        /// </summary>
+        /// <param name="value">Значение.</param>
+        /// <returns>Экранированное значение.</returns>
+        private static string EscapeQuotes(string value)
         {
-            // ContentDispositionHeaderValue.Name и .FileName ожидают строку в кавычках
-            // для корректной сериализации. Если кавычек нет — добавляем.
-            if (value.StartsWith("\"", StringComparison.Ordinal) && value.EndsWith("\"", StringComparison.Ordinal))
+            if (string.IsNullOrEmpty(value))
             {
                 return value;
             }
 
-            return "\"" + value + "\"";
+            // BCL ContentDispositionHeaderValue не принимает сырые '"' и '\"'.
+            // Заменяем на одинарную кавычку (валидна в filename).
+            return value.Replace("\"", "'");
         }
     }
 

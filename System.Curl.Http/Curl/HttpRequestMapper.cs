@@ -190,35 +190,49 @@ namespace System.Curl.Http.Curl
         //  Тело запроса
         // ================================================================
 
+        /// <summary>
+        /// Применяет тело запроса: заголовки тела и данные.
+        /// <c>Content-Length</c> вручную не ставится — libcurl сам выставляет его
+        /// из <c>CURLOPT_POSTFIELDSIZE</c> (иначе дубль ломает передачу тела).
+        /// </summary>
+        /// <param name="content">Тело запроса.</param>
+        /// <param name="session">Сессия libcurl.</param>
+        /// <param name="cancellationToken">Токен отмены.</param>
         private static async Task ApplyContentAsync(
             HttpContent content,
             CurlEasySession session,
             CancellationToken cancellationToken)
         {
-            // Заголовки тела (Content-Type, Content-Length, Content-Encoding и т.д.)
+            // Заголовки тела (Content-Type, Content-Encoding и т.д.).
+            // Content-Length не добавляем: libcurl выставит его из POSTFIELDSIZE,
+            // а ручной Content-Length дублируется и ломает передачу тела.
             foreach (var header in content.Headers)
             {
+                if (string.Equals(header.Key, "Content-Length", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
                 foreach (var value in header.Value)
                 {
+                    Logger.Trace(Category, $"[content] header: {header.Key}: {value}");
                     session.AddHeader($"{header.Key}: {value}");
                 }
-            }
-
-            // Content-Length: если известен — устанавливаем вручную,
-            // чтобы libcurl не пытался вычислять его сам через chunked.
-            var contentLength = content.GetContentLength();
-            if (contentLength.HasValue)
-            {
-                session.AddHeader($"Content-Length: {contentLength.Value}");
             }
 
             // Тело как массив байт. Для больших тел это может быть
             // неоптимально (всё в память), но для API-запросов — норма.
             var body = await content.ReadAsByteArrayInternalAsync(cancellationToken).ConfigureAwait(false);
 
+            Logger.Trace(Category, $"[content] body.Length = {body.Length}");
+
             if (body.Length > 0)
             {
                 session.SetPostData(body);
+            }
+            else
+            {
+                Logger.Warning(Category, "[content] body.Length == 0 — SetPostData не вызван!");
             }
         }
 

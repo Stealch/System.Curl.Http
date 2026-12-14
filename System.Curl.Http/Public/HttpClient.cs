@@ -1,9 +1,11 @@
 ﻿#nullable enable
 
 using System;
+using System.Collections.Generic;
 using System.Net.Http.Headers;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Curl.Http.Internal;
 
 namespace System.Curl.Http
 {
@@ -28,8 +30,11 @@ namespace System.Curl.Http
 
         private readonly HttpMessageHandler _handler;
         private readonly bool _disposeHandler;
+        private readonly object _pendingLock = new object();
+        private readonly HashSet<CancellationTokenSource> _pendingRequests = new HashSet<CancellationTokenSource>();
         private HttpRequestHeaders? _defaultRequestHeaders;
         private bool _disposed;
+        private TimeSpan _timeout;
 
         /// <summary>
         /// Создаёт клиент с обработчиком по умолчанию
@@ -84,8 +89,28 @@ namespace System.Curl.Http
         /// </summary>
         /// <remarks>
         /// <see cref="System.Threading.Timeout.InfiniteTimeSpan"/> отключает таймаут.
+        /// Допустимые значения: положительный <see cref="TimeSpan"/> или
+        /// <see cref="System.Threading.Timeout.InfiniteTimeSpan"/>.
         /// </remarks>
-        public TimeSpan Timeout { get; set; }
+        /// <exception cref="ArgumentOutOfRangeException">
+        /// Значение не положительное и не <see cref="System.Threading.Timeout.InfiniteTimeSpan"/>.
+        /// </exception>
+        public TimeSpan Timeout
+        {
+            get => _timeout;
+            set
+            {
+                if (value != System.Threading.Timeout.InfiniteTimeSpan && value <= TimeSpan.Zero)
+                {
+                    throw new ArgumentOutOfRangeException(
+                        nameof(value),
+                        value,
+                        "Timeout должен быть положительным или Timeout.InfiniteTimeSpan.");
+                }
+
+                _timeout = value;
+            }
+        }
 
         /// <summary>
         /// Максимальный размер буфера тела ответа. По умолчанию <see cref="int.MaxValue"/>.
@@ -141,9 +166,13 @@ namespace System.Curl.Http
             using var timeoutCts = CreateTimeoutTokenSource(cancellationToken);
             var linkedToken = timeoutCts?.Token ?? cancellationToken;
 
+            // Регистрируем запрос для CancelPendingRequests.
+            var requestCts = CancellationTokenSource.CreateLinkedTokenSource(linkedToken);
+            RegisterPending(requestCts);
+
             try
             {
-                var response = await _handler.SendAsyncInternal(request, linkedToken).ConfigureAwait(false);
+                var response = await _handler.SendAsyncInternal(request, requestCts.Token).ConfigureAwait(false);
                 response.RequestMessage = request;
 
                 // При ResponseContentRead буферизуем тело целиком.
@@ -158,10 +187,16 @@ namespace System.Curl.Http
                 timeoutCts?.IsCancellationRequested == true &&
                 !cancellationToken.IsCancellationRequested)
             {
-                // Отмена по таймауту, а не пользователем.
+                // Отмена по таймауту (timeoutCts), а не пользователем (cancellationToken).
+                // requestCts — linked с timeoutCts, поэтому тоже отменён; его не проверяем.
                 throw new TaskCanceledException(
                     $"Запрос превысил таймаут {Timeout}.",
                     new TimeoutException());
+            }
+            finally
+            {
+                UnregisterPending(requestCts);
+                requestCts.Dispose();
             }
         }
 
@@ -382,9 +417,9 @@ namespace System.Curl.Http
         {
             var response = await GetAsync(requestUri, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
-            return response.Content != null
+            return response.Stream ?? (response.Content != null
                 ? await response.Content.ReadAsStreamAsync().ConfigureAwait(false)
-                : System.IO.Stream.Null;
+                : System.IO.Stream.Null);
         }
 
         /// <summary>GET-запрос, возвращает тело как поток.</summary>
@@ -392,9 +427,9 @@ namespace System.Curl.Http
         {
             var response = await GetAsync(requestUri, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
-            return response.Content != null
+            return response.Stream ?? (response.Content != null
                 ? await response.Content.ReadAsStreamAsync().ConfigureAwait(false)
-                : System.IO.Stream.Null;
+                : System.IO.Stream.Null);
         }
 
         // ================================================================
@@ -405,14 +440,39 @@ namespace System.Curl.Http
         /// Отменяет все незавершённые запросы.
         /// </summary>
         /// <remarks>
-        /// В текущей реализации no-op: каждый запрос имеет свой
-        /// <see cref="CancellationToken"/>, и отмена конкретного запроса
-        /// делается через него.
+        /// Каждый активный запрос имеет свой <see cref="CancellationTokenSource"/>,
+        /// зарегистрированный в клиенте. Вызов отменяет все такие источники;
+        /// запросы завершаются с <see cref="OperationCanceledException"/>.
+        /// Отмена конкретного запроса по-прежнему доступна через
+        /// <see cref="CancellationToken"/>.
         /// </remarks>
         public void CancelPendingRequests()
         {
-            // TODO: реализовать, если понадобится. Требует отслеживания
-            // активных CancellationTokenSource на уровне клиента.
+            CancellationTokenSource[] pending;
+            lock (_pendingLock)
+            {
+                pending = new CancellationTokenSource[_pendingRequests.Count];
+                _pendingRequests.CopyTo(pending);
+            }
+
+            System.Curl.Http.Internal.Logger.Trace(
+                "HttpClient",
+                $"[cancelpending] active = {pending.Length}");
+
+            foreach (var cts in pending)
+            {
+                try
+                {
+                    cts.Cancel();
+                    System.Curl.Http.Internal.Logger.Trace(
+                        "HttpClient",
+                        "[cancelpending] cts.Cancel() called");
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Запрос уже завершился — игнорируем.
+                }
+            }
         }
 
         /// <inheritdoc />
@@ -432,9 +492,14 @@ namespace System.Curl.Http
                 return;
             }
 
-            if (disposing && _disposeHandler)
+            if (disposing)
             {
-                _handler.Dispose();
+                CancelPendingRequests();
+
+                if (_disposeHandler)
+                {
+                    _handler.Dispose();
+                }
             }
 
             _disposed = true;
@@ -444,6 +509,41 @@ namespace System.Curl.Http
         //  Внутренняя реализация
         // ================================================================
 
+        /// <summary>
+        /// Регистрирует активный запрос для <see cref="CancelPendingRequests"/>.
+        /// </summary>
+        /// <param name="cts">Источник отмены запроса.</param>
+        private void RegisterPending(CancellationTokenSource cts)
+        {
+            lock (_pendingLock)
+            {
+                _pendingRequests.Add(cts);
+                Logger.Trace(
+                    "HttpClient",
+                    $"[registerpending] added, total = {_pendingRequests.Count}");
+            }
+        }
+
+        /// <summary>
+        /// Снимает запрос с учёта (после завершения).
+        /// </summary>
+        /// <param name="cts">Источник отмены запроса.</param>
+        private void UnregisterPending(CancellationTokenSource cts)
+        {
+            lock (_pendingLock)
+            {
+                _pendingRequests.Remove(cts);
+            }
+        }
+
+        /// <summary>
+        /// Применяет <see cref="BaseAddress"/> к запросу: устанавливает URI,
+        /// если он не задан, или разрешает относительный URI.
+        /// </summary>
+        /// <param name="request">HTTP-запрос.</param>
+        /// <exception cref="InvalidOperationException">
+        /// URI не задан, и <see cref="BaseAddress"/> не установлен.
+        /// </exception>
         private void PrepareRequestMessage(HttpRequestMessage request)
         {
             if (request.RequestUri == null)
@@ -454,10 +554,8 @@ namespace System.Curl.Http
                         "URI запроса не задан, и BaseAddress не установлен.");
                 }
 
-                // Оставляем RequestUri == null: транспорт получит BaseAddress отдельно.
-                // (На практике HttpClient требует URI в запросе; здесь
-                // мы просто полагаемся на то, что пользователь передаст
-                // абсолютный URI или BaseAddress.)
+                // BCL-семантика: если URI не задан, используется BaseAddress.
+                request.RequestUri = BaseAddress;
                 return;
             }
 

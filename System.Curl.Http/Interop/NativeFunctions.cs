@@ -66,8 +66,11 @@ namespace System.Curl.Http.Interop
         // ================================================================
 
         /// <summary><c>CURLcode curl_easy_setopt(CURL*, CURLoption, const char*)</c>.</summary>
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl, CharSet = CharSet.Ansi, BestFitMapping = false, ThrowOnUnmappableChar = true)]
-        internal delegate CURLcode CurlEasySetoptStringDelegate(IntPtr handle, CURLoption option, string value);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        internal delegate CURLcode CurlEasySetoptStringDelegate(
+            IntPtr handle,
+            CURLoption option,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string value);
 
         /// <summary><c>CURLcode curl_easy_setopt(CURL*, CURLoption, long)</c>.</summary>
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -130,8 +133,10 @@ namespace System.Curl.Http.Interop
         // ================================================================
 
         /// <summary><c>struct curl_slist* curl_slist_append(struct curl_slist*, const char*)</c>.</summary>
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl, CharSet = CharSet.Ansi, BestFitMapping = false, ThrowOnUnmappableChar = true)]
-        internal delegate IntPtr CurlSlistAppendDelegate(IntPtr list, string data);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        internal delegate IntPtr CurlSlistAppendDelegate(
+            IntPtr list,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string data);
 
         /// <summary><c>void curl_slist_free_all(struct curl_slist*)</c>.</summary>
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]

@@ -153,33 +153,63 @@ namespace System.Curl.Http
             set => SetSingleValue(DateName, value?.ToString("R"));
         }
 
-        /// <summary>Expect-Continue (специфичный для .NET Framework).</summary>
+        /// <summary>
+        /// Expect: 100-continue. <see langword="true"/>, если заголовок
+        /// <c>Expect</c> содержит <c>100-continue</c>.
+        /// </summary>
+        /// <remarks>
+        /// Вычисляемое свойство (как в BCL): не добавляет отдельный заголовок,
+        /// а управляет значением <c>100-continue</c> в заголовке <c>Expect</c>.
+        /// </remarks>
         public bool? ExpectContinue
         {
             get
             {
-                var value = GetSingleValue(ExpectContinueName);
-                if (value == null)
+                var expect = GetSingleValue(ExpectName);
+                if (expect == null)
                 {
                     return null;
                 }
 
-                if (bool.TryParse(value, out var result))
-                {
-                    return result;
-                }
-
-                return null;
+                return expect.IndexOf("100-continue", StringComparison.OrdinalIgnoreCase) >= 0;
             }
             set
             {
-                if (value.HasValue)
+                var expect = GetSingleValue(ExpectName);
+
+                if (value == true)
                 {
-                    SetSingleValue(ExpectContinueName, value.Value ? "true" : "false");
+                    // Добавляем 100-continue, если его ещё нет.
+                    if (expect == null)
+                    {
+                        SetSingleValue(ExpectName, "100-continue");
+                    }
+                    else if (expect.IndexOf("100-continue", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        SetSingleValue(ExpectName, expect + ", 100-continue");
+                    }
+                }
+                else if (value == false)
+                {
+                    // Убираем 100-continue из Expect.
+                    if (expect != null)
+                    {
+                        var cleaned = expect.Replace("100-continue", string.Empty)
+                                            .Trim().TrimStart(',').TrimEnd(',').Trim();
+                        if (cleaned.Length == 0)
+                        {
+                            SetSingleValue(ExpectName, null);
+                        }
+                        else
+                        {
+                            SetSingleValue(ExpectName, cleaned);
+                        }
+                    }
                 }
                 else
                 {
-                    SetSingleValue(ExpectContinueName, null);
+                    // null — убираем заголовок целиком.
+                    SetSingleValue(ExpectName, null);
                 }
             }
         }

@@ -32,6 +32,7 @@ namespace System.Curl.Http.Interop
     internal static class NativeMethods
     {
         private static readonly IntPtr _libHandle;
+        private static bool _globalInitialized;
 
         static NativeMethods()
         {
@@ -42,6 +43,35 @@ namespace System.Curl.Http.Interop
             {
                 throw new InvalidOperationException("libcurl не загружен: handle = 0.");
             }
+
+            EnsureGlobalInit();
+        }
+
+        /// <summary>
+        /// Вызывает <c>curl_global_init(CURL_GLOBAL_DEFAULT)</c> один раз
+        /// (идемпотентно). libcurl требует, чтобы глобальная инициализация
+        /// была выполнена до любого другого вызова, иначе <c>curl_easy_init</c>
+        /// сделает это автоматически, но не потокобезопасно.
+        /// </summary>
+        private static void EnsureGlobalInit()
+        {
+            if (_globalInitialized)
+            {
+                return;
+            }
+
+            // CURL_GLOBAL_DEFAULT = CURL_GLOBAL_SSL | CURL_GLOBAL_WINSOCK = 1 | 2 = 3.
+            const long CURL_GLOBAL_DEFAULT = 3L;
+
+            var result = Curl_global_init(CURL_GLOBAL_DEFAULT);
+            if (result != CURLcode.CURLE_OK)
+            {
+                throw new InvalidOperationException(
+                    $"curl_global_init failed: {result} ({(int)result}).");
+            }
+
+            _globalInitialized = true;
+            Logger.Info("NativeMethods", "curl_global_init выполнен (CURL_GLOBAL_DEFAULT).");
         }
 
         // ================================================================
@@ -285,6 +315,8 @@ namespace System.Curl.Http.Interop
         /// <summary>
         /// Читает C-строку из <paramref name="ptr"/> как UTF-8.
         /// </summary>
+        /// <param name="ptr">Указатель на C-строку.</param>
+        /// <returns>Строка или <see langword="null"/> для <see cref="IntPtr.Zero"/>.</returns>
         public static string? PtrToStringUtf8(IntPtr ptr)
         {
             if (ptr == IntPtr.Zero)

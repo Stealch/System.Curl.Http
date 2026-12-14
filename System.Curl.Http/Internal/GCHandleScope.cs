@@ -15,10 +15,13 @@ namespace System.Curl.Http.Internal
     /// <list type="bullet">
     ///   <item><see cref="Alloc(object)"/> — обычный <see cref="GCHandleType.Normal"/>.
     ///   Используется для делегатов и managed-объектов состояния (<see cref="System.IO.MemoryStream"/>,
-    ///   <see cref="System.Text.StringBuilder"/>), которые не требуют фиксации в памяти.</item>
+    ///   <see cref="System.Text.StringBuilder"/>), которые не требуют фиксации в памяти.
+    ///   <see cref="Handle"/> возвращает токен handle (<see cref="GCHandle.ToIntPtr(GCHandle)"/>),
+    ///   который восстанавливается через <see cref="GCHandle.FromIntPtr(IntPtr)"/>.</item>
     ///   <item><see cref="Pin(object)"/> — <see cref="GCHandleType.Pinned"/>.
     ///   Используется для <see cref="byte"/>[]-буферов, чей адрес передаётся в native-код
-    ///   и должен оставаться стабильным.</item>
+    ///   и должен оставаться стабильным. <see cref="Handle"/> возвращает <b>адрес</b> данных
+    ///   (<see cref="GCHandle.AddrOfPinnedObject"/>), а не токен.</item>
     /// </list>
     /// </para>
     /// <para>
@@ -31,10 +34,12 @@ namespace System.Curl.Http.Internal
     internal struct GCHandleScope : IDisposable
     {
         private GCHandle _handle;
+        private bool _isPinned;
 
-        private GCHandleScope(GCHandle handle)
+        private GCHandleScope(GCHandle handle, bool isPinned)
         {
             _handle = handle;
+            _isPinned = isPinned;
         }
 
         /// <summary>
@@ -48,7 +53,7 @@ namespace System.Curl.Http.Internal
                 throw new ArgumentNullException(nameof(target));
             }
 
-            return new GCHandleScope(GCHandle.Alloc(target, GCHandleType.Normal));
+            return new GCHandleScope(GCHandle.Alloc(target, GCHandleType.Normal), isPinned: false);
         }
 
         /// <summary>
@@ -63,13 +68,15 @@ namespace System.Curl.Http.Internal
                 throw new ArgumentNullException(nameof(target));
             }
 
-            return new GCHandleScope(GCHandle.Alloc(target, GCHandleType.Pinned));
+            return new GCHandleScope(GCHandle.Alloc(target, GCHandleType.Pinned), isPinned: true);
         }
 
         /// <summary>
         /// Указатель для передачи в неуправляемый код.
-        /// Для <see cref="Alloc(object)"/> — токен, не адрес объекта.
-        /// Для <see cref="Pin(object)"/> — адрес зафиксированного объекта.
+        /// Для <see cref="Alloc(object)"/> — токен, не адрес объекта
+        /// (восстанавливается через <see cref="GCHandle.FromIntPtr(IntPtr)"/>).
+        /// Для <see cref="Pin(object)"/> — <b>адрес</b> зафиксированного объекта
+        /// (<see cref="GCHandle.AddrOfPinnedObject"/>).
         /// </summary>
         /// <exception cref="InvalidOperationException">Scope уже освобождён.</exception>
         public IntPtr Handle
@@ -81,7 +88,9 @@ namespace System.Curl.Http.Internal
                     throw new InvalidOperationException("GCHandleScope уже освобождён.");
                 }
 
-                return GCHandle.ToIntPtr(_handle);
+                // Pinned → адрес данных (AddrOfPinnedObject), пригодный для native-кода.
+                // Normal → токен handle (ToIntPtr) для round-trip через FromIntPtr.
+                return _isPinned ? _handle.AddrOfPinnedObject() : GCHandle.ToIntPtr(_handle);
             }
         }
 
@@ -99,6 +108,7 @@ namespace System.Curl.Http.Internal
             {
                 _handle.Free();
                 _handle = default;
+                _isPinned = false;
             }
         }
     }

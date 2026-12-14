@@ -181,11 +181,11 @@ namespace System.Curl.Http
         }
 
         /// <summary>
-        /// Загружает тело в буфер в памяти.
+        /// Загружает тело в буфер в памяти (без ограничения размера, как в BCL).
         /// </summary>
         public Task LoadIntoBufferAsync()
         {
-            return LoadIntoBufferAsync(DefaultBufferSize);
+            return LoadIntoBufferAsync(long.MaxValue);
         }
 
         /// <summary>

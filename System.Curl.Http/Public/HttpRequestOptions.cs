@@ -68,7 +68,11 @@ namespace System.Curl.Http
                 return true;
             }
 
+            // default(T) может быть null для ссылочных T; при return false
+            // значение не используется вызывающим (контракт TryGetValue).
+#pragma warning disable CS8601 // Possible null reference assignment
             value = default;
+#pragma warning restore CS8601
             return false;
         }
 

@@ -62,13 +62,24 @@ namespace System.Curl.Http
 
                 first = false;
 
-                sb.Append(Uri.EscapeDataString(pair.Key));
+                sb.Append(EncodeFormComponent(pair.Key));
                 sb.Append('=');
-                sb.Append(Uri.EscapeDataString(pair.Value ?? string.Empty));
+                sb.Append(EncodeFormComponent(pair.Value ?? string.Empty));
             }
 
             // URL-encoded строка содержит только ASCII, поэтому кодировка не важна.
             return Encoding.ASCII.GetBytes(sb.ToString());
+        }
+
+        /// <summary>
+        /// Кодирует компонент формы: <see cref="Uri.EscapeDataString"/>,
+        /// затем <c>%20</c> → <c>+</c> (требование form-urlencoded).
+        /// </summary>
+        /// <param name="value">Значение для кодирования.</param>
+        /// <returns>Закодированная строка.</returns>
+        private static string EncodeFormComponent(string value)
+        {
+            return Uri.EscapeDataString(value).Replace("%20", "+");
         }
     }
 }

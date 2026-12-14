@@ -28,6 +28,12 @@ namespace System.Curl.Http.Curl
             new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>
+        /// Trailing-заголовки (chunked trailers), пришедшие после тела.
+        /// </summary>
+        public Dictionary<string, List<string>> TrailingHeaders { get; } =
+            new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
         /// Тело ответа. В стриминговом режиме остаётся пустым.
         /// </summary>
         public byte[] Body { get; set; } = Array.Empty<byte>();
@@ -160,7 +166,8 @@ namespace System.Curl.Http.Curl
             {
                 _responseStream.Complete();
                 Logger.Trace(Category,
-                    $"Стриминг завершён: status={Response.StatusCode}, headers={Response.Headers.Count}.");
+                    $"Стриминг завершён: status={Response.StatusCode}, headers={Response.Headers.Count}, " +
+                    $"trailers={Response.TrailingHeaders.Count}.");
                 return Response;
             }
 
@@ -170,7 +177,8 @@ namespace System.Curl.Http.Curl
             Logger.Trace(Category,
                 $"Завершено: status={Response.StatusCode}, " +
                 $"headers={Response.Headers.Count}, " +
-                $"body={Response.Body.Length} байт.");
+                $"body={Response.Body.Length} байт, " +
+                $"trailers={Response.TrailingHeaders.Count}.");
 
             return Response;
         }
@@ -296,6 +304,13 @@ namespace System.Curl.Http.Curl
                 {
                     StartNewResponse();
                     ParseStatusLine(line);
+                    return;
+                }
+
+                // Trailer после chunked: добавляем в TrailingHeaders, а не игнорируем.
+                if (line.Length > 0)
+                {
+                    ParseTrailingHeaderLine(line);
                 }
 
                 return;
@@ -402,6 +417,37 @@ namespace System.Curl.Http.Curl
             {
                 values = new List<string>(1);
                 Response.Headers[name] = values;
+            }
+
+            values.Add(value);
+        }
+
+        /// <summary>
+        /// Разбирает trailer-заголовок (после chunked-тела) и добавляет
+        /// в <see cref="ParsedHttpResponse.TrailingHeaders"/>.
+        /// </summary>
+        /// <param name="line">Строка заголовка.</param>
+        private void ParseTrailingHeaderLine(string line)
+        {
+            var colonIndex = line.IndexOf(':');
+            if (colonIndex <= 0)
+            {
+                Logger.Warning(Category, $"Некорректный trailer-заголовок: '{line}'.");
+                return;
+            }
+
+            var name = line.Substring(0, colonIndex).Trim();
+            var value = line.Substring(colonIndex + 1).TrimStart();
+
+            if (name.Length == 0)
+            {
+                return;
+            }
+
+            if (!Response.TrailingHeaders.TryGetValue(name, out var values))
+            {
+                values = new List<string>(1);
+                Response.TrailingHeaders[name] = values;
             }
 
             values.Add(value);
